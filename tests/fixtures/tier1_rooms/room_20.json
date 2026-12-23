@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "booth",
+  "dimensions_m": [
+    2.4,
+    2.1,
+    2.2
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 71.5,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 78.0,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 81.71428571428571,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 105.81233387464809,
+      "indices": [
+        1,
+        0,
+        1
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 108.57934651578964,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 112.96558984839551,
+      "indices": [
+        0,
+        1,
+        1
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_20",
+  "listening_seat_m": [
+    1.488,
+    1.05,
+    1.05
+  ],
+  "rt60_s": 0.2,
+  "schroeder_hz": 268.608,
+  "slug": "micro_booth",
+  "speakers_m": {
+    "L": [
+      0.528,
+      0.588,
+      1.05
+    ],
+    "R": [
+      0.528,
+      1.512,
+      1.05
+    ]
+  },
+  "volume_m3": 11.088
+}

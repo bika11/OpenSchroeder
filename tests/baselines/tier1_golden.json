@@ -1,0 +1,254 @@
+{
+  "aggregate": {
+    "max_nmp_boost_db": 0.0,
+    "mean_erb_error_above_fs_db": 1.2074,
+    "mean_erb_error_below_fs_db": 3.3539,
+    "mean_grade_score": 91.87,
+    "mean_msv_20_200_db2": 20.1043
+  },
+  "rng_seed": 20261223,
+  "room_count": 24,
+  "rooms": [
+    {
+      "erb_error_above_fs_db": 1.2605,
+      "erb_error_below_fs_db": 3.3182,
+      "grade_score": 95.13,
+      "headroom_loss_db": -3.5,
+      "id": "room_00",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 20.1755,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.0832,
+      "erb_error_below_fs_db": 3.092,
+      "grade_score": 98.6,
+      "headroom_loss_db": -3.5,
+      "id": "room_01",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 17.8104,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.3278,
+      "erb_error_below_fs_db": 3.6317,
+      "grade_score": 90.08,
+      "headroom_loss_db": -3.5,
+      "id": "room_02",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 21.7601,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.3654,
+      "erb_error_below_fs_db": 3.8614,
+      "grade_score": 85.35,
+      "headroom_loss_db": -3.5,
+      "id": "room_03",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 23.5319,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.1849,
+      "erb_error_below_fs_db": 3.1129,
+      "grade_score": 96.58,
+      "headroom_loss_db": -3.5,
+      "id": "room_04",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 18.8089,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.3198,
+      "erb_error_below_fs_db": 3.7295,
+      "grade_score": 85.26,
+      "headroom_loss_db": -3.5,
+      "id": "room_05",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 22.4706,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.0487,
+      "erb_error_below_fs_db": 2.8844,
+      "grade_score": 94.34,
+      "headroom_loss_db": -3.5,
+      "id": "room_06",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 16.0316,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.2805,
+      "erb_error_below_fs_db": 3.4667,
+      "grade_score": 92.61,
+      "headroom_loss_db": -3.5,
+      "id": "room_07",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 21.1385,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.4772,
+      "erb_error_below_fs_db": 4.0953,
+      "grade_score": 80.93,
+      "headroom_loss_db": -3.5,
+      "id": "room_08",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 25.2007,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.1634,
+      "erb_error_below_fs_db": 3.27,
+      "grade_score": 95.89,
+      "headroom_loss_db": -3.5,
+      "id": "room_09",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 19.4917,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.2687,
+      "erb_error_below_fs_db": 3.4019,
+      "grade_score": 93.82,
+      "headroom_loss_db": -3.5,
+      "id": "room_10",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 20.23,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.2181,
+      "erb_error_below_fs_db": 3.3754,
+      "grade_score": 95.35,
+      "headroom_loss_db": -3.5,
+      "id": "room_11",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 19.9051,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.1275,
+      "erb_error_below_fs_db": 3.0767,
+      "grade_score": 97.75,
+      "headroom_loss_db": -3.5,
+      "id": "room_12",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 19.374,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.1279,
+      "erb_error_below_fs_db": 3.0624,
+      "grade_score": 98.79,
+      "headroom_loss_db": -3.5,
+      "id": "room_13",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 18.7545,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.0574,
+      "erb_error_below_fs_db": 2.9319,
+      "grade_score": 95.55,
+      "headroom_loss_db": -3.5,
+      "id": "room_14",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 17.7018,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.0136,
+      "erb_error_below_fs_db": 2.9429,
+      "grade_score": 93.47,
+      "headroom_loss_db": -3.5,
+      "id": "room_15",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 16.7934,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.2446,
+      "erb_error_below_fs_db": 3.4593,
+      "grade_score": 92.01,
+      "headroom_loss_db": -3.5,
+      "id": "room_16",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 21.631,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 0.9501,
+      "erb_error_below_fs_db": 2.822,
+      "grade_score": 93.7,
+      "headroom_loss_db": -3.5,
+      "id": "room_17",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 16.2718,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.5798,
+      "erb_error_below_fs_db": 4.4271,
+      "grade_score": 76.79,
+      "headroom_loss_db": -3.5,
+      "id": "room_18",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 27.5584,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.5444,
+      "erb_error_below_fs_db": 4.6173,
+      "grade_score": 71.22,
+      "headroom_loss_db": -3.5,
+      "id": "room_19",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 27.9064,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 0.9428,
+      "erb_error_below_fs_db": 2.6929,
+      "grade_score": 90.55,
+      "headroom_loss_db": -3.5,
+      "id": "room_20",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 15.606,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.1509,
+      "erb_error_below_fs_db": 3.108,
+      "grade_score": 98.66,
+      "headroom_loss_db": -3.5,
+      "id": "room_21",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 18.0585,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.151,
+      "erb_error_below_fs_db": 3.2012,
+      "grade_score": 97.74,
+      "headroom_loss_db": -3.5,
+      "id": "room_22",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 18.5296,
+      "prer_db": -38.5
+    },
+    {
+      "erb_error_above_fs_db": 1.0902,
+      "erb_error_below_fs_db": 2.9121,
+      "grade_score": 94.71,
+      "headroom_loss_db": -3.5,
+      "id": "room_23",
+      "max_nmp_boost_db": 0.0,
+      "msv_20_200_db2": 17.7638,
+      "prer_db": -38.5
+    }
+  ],
+  "schema_version": "1.0.0"
+}

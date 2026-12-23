@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "cubic",
+  "dimensions_m": [
+    3.6,
+    3.6,
+    3.6
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 47.666666666666664,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 47.666666666666664,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 47.666666666666664,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 67.41084647311753,
+      "indices": [
+        0,
+        1,
+        1
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 67.41084647311753,
+      "indices": [
+        1,
+        0,
+        1
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 67.41084647311753,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_02",
+  "listening_seat_m": [
+    2.232,
+    1.8,
+    1.05
+  ],
+  "rt60_s": 0.55,
+  "schroeder_hz": 217.149,
+  "slug": "cubic_worst_case",
+  "speakers_m": {
+    "L": [
+      0.792,
+      1.008,
+      1.05
+    ],
+    "R": [
+      0.792,
+      2.592,
+      1.05
+    ]
+  },
+  "volume_m3": 46.656
+}

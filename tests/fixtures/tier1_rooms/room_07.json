@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "basement",
+  "dimensions_m": [
+    7.2,
+    4.8,
+    2.25
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 23.833333333333332,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 35.75,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 42.96615269927921,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 47.666666666666664,
+      "indices": [
+        2,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 59.583333333333336,
+      "indices": [
+        2,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 71.49999999999999,
+      "indices": [
+        3,
+        0,
+        0
+      ],
+      "type": "axial"
+    }
+  ],
+  "id": "room_07",
+  "listening_seat_m": [
+    4.464,
+    2.4,
+    1.05
+  ],
+  "rt60_s": 0.5,
+  "schroeder_hz": 160.375,
+  "slug": "deep_basement",
+  "speakers_m": {
+    "L": [
+      1.584,
+      1.344,
+      1.05
+    ],
+    "R": [
+      1.584,
+      3.456,
+      1.05
+    ]
+  },
+  "volume_m3": 77.76
+}

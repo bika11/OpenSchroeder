@@ -40,3 +40,13 @@ Ephemeral inbox capturing **mistakes, friction, measurement surprises, and repea
 - **root_cause:** Branch label changed between `agent-board claim` (`no-git`) and `agent-board done` (`HEAD`) because `git init` ran in between.
 - **proposed_fix:** Always run `git init` (or confirm an existing git repo) before calling `agent-board claim`.
 - **status:** open
+
+### L-20261223-02 — Discrete Farina time-domain inverse filter needs extra `1/fs` factor
+- **date:** 2026-12-23
+- **category:** dsp-math
+- **severity:** high
+- **occurrences:** 1
+- **external_signal:** ESS loopback unit test in `dsp-ref/tests/test_measurement.py` failed amplitude calibration until denominator used `fs^2` instead of `fs`.
+- **root_cause:** Continuous-time Farina formula integrates over `dt = 1/fs`; discrete convolution sums samples without multiplying by `dt`, so the discrete inverse requires `4*f2 / (A0^2 * L * fs^2)`.
+- **proposed_fix:** Record exact discrete factor in `docs/specs/0001-measurement-and-lucky-capture.md` and guard both Python and Rust with the `0.00 ± 0.05 dB` loopback identity test.
+- **status:** open

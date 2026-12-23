@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "open_plan",
+  "dimensions_m": [
+    8.5,
+    5.8,
+    3.1
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 20.188235294117646,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 29.586206896551726,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 35.81771185902615,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 40.37647058823529,
+      "indices": [
+        2,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 50.05599879822792,
+      "indices": [
+        2,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 55.354838709677416,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    }
+  ],
+  "id": "room_05",
+  "listening_seat_m": [
+    5.27,
+    2.9,
+    1.05
+  ],
+  "rt60_s": 0.58,
+  "schroeder_hz": 123.208,
+  "slug": "large_open_living",
+  "speakers_m": {
+    "L": [
+      1.87,
+      1.624,
+      1.05
+    ],
+    "R": [
+      1.87,
+      4.176,
+      1.05
+    ]
+  },
+  "volume_m3": 152.83
+}

@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "hallway",
+  "dimensions_m": [
+    8.0,
+    2.1,
+    2.5
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 21.45,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 42.9,
+      "indices": [
+        2,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 64.35,
+      "indices": [
+        3,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 68.64,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 71.9135042950905,
+      "indices": [
+        1,
+        0,
+        1
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 80.94355811304567,
+      "indices": [
+        2,
+        0,
+        1
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_03",
+  "listening_seat_m": [
+    4.96,
+    1.05,
+    1.05
+  ],
+  "rt60_s": 0.65,
+  "schroeder_hz": 248.807,
+  "slug": "narrow_hallway",
+  "speakers_m": {
+    "L": [
+      1.76,
+      0.588,
+      1.05
+    ],
+    "R": [
+      1.76,
+      1.512,
+      1.05
+    ]
+  },
+  "volume_m3": 42.0
+}

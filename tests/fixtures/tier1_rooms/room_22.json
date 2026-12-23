@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "hifi",
+  "dimensions_m": [
+    5.4,
+    3.95,
+    2.62
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 31.777777777777775,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 43.443037974683534,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 53.824945043758504,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 63.55555555555555,
+      "indices": [
+        2,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 65.49618320610686,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 72.79819486128582,
+      "indices": [
+        1,
+        0,
+        1
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_22",
+  "listening_seat_m": [
+    3.348,
+    1.975,
+    1.05
+  ],
+  "rt60_s": 0.39,
+  "schroeder_hz": 167.077,
+  "slug": "listening_room_b",
+  "speakers_m": {
+    "L": [
+      1.188,
+      1.106,
+      1.05
+    ],
+    "R": [
+      1.188,
+      2.844,
+      1.05
+    ]
+  },
+  "volume_m3": 55.8846
+}

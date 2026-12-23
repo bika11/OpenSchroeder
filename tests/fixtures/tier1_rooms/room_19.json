@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "atrium",
+  "dimensions_m": [
+    6.2,
+    4.7,
+    5.0
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 27.677419354838708,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 34.32,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 36.51063829787234,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 44.089703357400815,
+      "indices": [
+        1,
+        0,
+        1
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 45.81556778063175,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 50.10877277401695,
+      "indices": [
+        0,
+        1,
+        1
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_19",
+  "listening_seat_m": [
+    3.844,
+    2.35,
+    1.05
+  ],
+  "rt60_s": 0.9,
+  "schroeder_hz": 157.189,
+  "slug": "double_height_atrium",
+  "speakers_m": {
+    "L": [
+      1.364,
+      1.316,
+      1.05
+    ],
+    "R": [
+      1.364,
+      3.384,
+      1.05
+    ]
+  },
+  "volume_m3": 145.7
+}

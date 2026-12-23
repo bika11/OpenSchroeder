@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "attic",
+  "dimensions_m": [
+    5.0,
+    3.8,
+    2.15
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 34.32,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 45.1578947368421,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 56.71946629741602,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 68.64,
+      "indices": [
+        2,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 79.81395348837209,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 82.16255264452117,
+      "indices": [
+        2,
+        1,
+        0
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_13",
+  "listening_seat_m": [
+    3.1,
+    1.9,
+    1.05
+  ],
+  "rt60_s": 0.35,
+  "schroeder_hz": 185.126,
+  "slug": "attic_low_ceiling",
+  "speakers_m": {
+    "L": [
+      1.1,
+      1.064,
+      1.05
+    ],
+    "R": [
+      1.1,
+      2.736,
+      1.05
+    ]
+  },
+  "volume_m3": 40.85
+}

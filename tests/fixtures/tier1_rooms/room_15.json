@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "mastering",
+  "dimensions_m": [
+    7.5,
+    5.2,
+    3.4
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 22.88,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 32.99999999999999,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 40.15587628230767,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 45.76,
+      "indices": [
+        2,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 50.470588235294116,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 55.41457097927051,
+      "indices": [
+        1,
+        0,
+        1
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_15",
+  "listening_seat_m": [
+    4.65,
+    2.6,
+    1.05
+  ],
+  "rt60_s": 0.28,
+  "schroeder_hz": 91.905,
+  "slug": "mastering_suite",
+  "speakers_m": {
+    "L": [
+      1.65,
+      1.456,
+      1.05
+    ],
+    "R": [
+      1.65,
+      3.744,
+      1.05
+    ]
+  },
+  "volume_m3": 132.6
+}

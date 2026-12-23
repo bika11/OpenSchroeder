@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "desktop",
+  "dimensions_m": [
+    3.1,
+    2.7,
+    2.5
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 55.354838709677416,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 63.55555555555555,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 68.64,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 84.28206695703248,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 88.17940671480163,
+      "indices": [
+        1,
+        0,
+        1
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 93.5454875553883,
+      "indices": [
+        0,
+        1,
+        1
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_14",
+  "listening_seat_m": [
+    1.922,
+    1.35,
+    1.05
+  ],
+  "rt60_s": 0.3,
+  "schroeder_hz": 239.474,
+  "slug": "office_desktop",
+  "speakers_m": {
+    "L": [
+      0.682,
+      0.756,
+      1.05
+    ],
+    "R": [
+      0.682,
+      1.944,
+      1.05
+    ]
+  },
+  "volume_m3": 20.925
+}

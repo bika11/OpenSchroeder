@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "golden",
+  "dimensions_m": [
+    6.4,
+    4.0,
+    2.5
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 26.8125,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 42.9,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 50.58972382065353,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 53.625,
+      "indices": [
+        2,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 68.64,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 68.6735074464673,
+      "indices": [
+        2,
+        1,
+        0
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_01",
+  "listening_seat_m": [
+    3.968,
+    2.0,
+    1.05
+  ],
+  "rt60_s": 0.32,
+  "schroeder_hz": 141.421,
+  "slug": "golden_ratio_studio",
+  "speakers_m": {
+    "L": [
+      1.408,
+      1.12,
+      1.05
+    ],
+    "R": [
+      1.408,
+      2.88,
+      1.05
+    ]
+  },
+  "volume_m3": 64.0
+}

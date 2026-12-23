@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "open_proxy",
+  "dimensions_m": [
+    6.8,
+    3.9,
+    2.7
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 25.235294117647058,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 44.00000000000001,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 50.470588235294116,
+      "indices": [
+        2,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 50.72297378115909,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 63.55555555555555,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 66.95730189319616,
+      "indices": [
+        2,
+        1,
+        0
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_10",
+  "listening_seat_m": [
+    4.216,
+    1.95,
+    1.05
+  ],
+  "rt60_s": 0.48,
+  "schroeder_hz": 163.75,
+  "slug": "l_shaped_proxy_a",
+  "speakers_m": {
+    "L": [
+      1.496,
+      1.092,
+      1.05
+    ],
+    "R": [
+      1.496,
+      2.808,
+      1.05
+    ]
+  },
+  "volume_m3": 71.604
+}

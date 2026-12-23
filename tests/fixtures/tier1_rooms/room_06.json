@@ -1,0 +1,87 @@
+{
+  "c0_mps": 343.2,
+  "category": "studio",
+  "dimensions_m": [
+    4.6,
+    3.5,
+    2.6
+  ],
+  "first_modes": [
+    {
+      "freq_hz": 37.30434782608696,
+      "indices": [
+        1,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 49.028571428571425,
+      "indices": [
+        0,
+        1,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 61.606941029856436,
+      "indices": [
+        1,
+        1,
+        0
+      ],
+      "type": "tangential"
+    },
+    {
+      "freq_hz": 65.99999999999999,
+      "indices": [
+        0,
+        0,
+        1
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 74.60869565217392,
+      "indices": [
+        2,
+        0,
+        0
+      ],
+      "type": "axial"
+    },
+    {
+      "freq_hz": 75.81302240861841,
+      "indices": [
+        1,
+        0,
+        1
+      ],
+      "type": "tangential"
+    }
+  ],
+  "id": "room_06",
+  "listening_seat_m": [
+    2.852,
+    1.75,
+    1.05
+  ],
+  "rt60_s": 0.25,
+  "schroeder_hz": 154.561,
+  "slug": "control_room_compact",
+  "speakers_m": {
+    "L": [
+      1.012,
+      0.98,
+      1.05
+    ],
+    "R": [
+      1.012,
+      2.52,
+      1.05
+    ]
+  },
+  "volume_m3": 41.86
+}
