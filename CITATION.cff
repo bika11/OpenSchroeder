@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+title: OpenSchroeder
+message: "If you use OpenSchroeder in academic work or benchmarks, please cite it using this metadata."
+type: software
+authors:
+  - given-names: Ante
+    family-names: Bikic
+repository-code: "https://github.com/bika11/OpenSchroeder"
+license:
+  - MIT
+  - Apache-2.0
+keywords:
+  - room-acoustics
+  - digital-room-correction
+  - loudspeaker-placement
+  - impulse-response
+  - psychoacoustics
+  - rust
+  - dsp
+  - sofa

@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  harness:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 scripts/check_harness.py
+
+  dsp-ref:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check if dsp-ref exists
+        id: check
+        run: test -f dsp-ref/pyproject.toml && echo "exists=true" >> "$GITHUB_OUTPUT" || echo "exists=false" >> "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.exists == 'true'
+        uses: astral-sh/setup-uv@v5
+      - if: steps.check.outputs.exists == 'true'
+        run: |
+          cd dsp-ref
+          uv venv --python 3.12
+          uv pip install -e ".[dev]"
+          uv run pytest -v
+
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check if Cargo.toml exists
+        id: check
+        run: test -f Cargo.toml && echo "exists=true" >> "$GITHUB_OUTPUT" || echo "exists=false" >> "$GITHUB_OUTPUT"
+      - if: steps.check.outputs.exists == 'true'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev pkg-config
+      - if: steps.check.outputs.exists == 'true'
+        uses: dtolnay/rust-toolchain@stable
+      - if: steps.check.outputs.exists == 'true'
+        run: cargo test --workspace

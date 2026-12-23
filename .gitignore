@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+dsp-ref/.venv/
+*.egg-info/
+.pytest_cache/
+
+# Rust / JS / Mobile / Build outputs
+target/
+node_modules/
+web/node_modules/
+dist/
+.gradle/
+build/
+*.apk
+
+# Secrets & OS
+.env
+.env.*
+.DS_Store
+
+# Raw audio captures (keep committed golden fixtures & baselines)
+captures/
+*.wav
+*.flac
+*.pcm
+!tests/fixtures/**/*.wav
+!tests/fixtures/**/*.json
+!tests/fixtures/**/*.orab
+!tests/baselines/**/*.json
