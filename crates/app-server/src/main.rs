@@ -73,6 +73,7 @@ pub struct AppState {
     pub active_room: RwLock<RoomProfile>,
     pub probe_player: LiveProbePlayer,
     pub session: RwLock<setup_api::StudioSession>,
+    pub ab_session: RwLock<Option<live_api::BlindAbSession>>,
 }
 
 impl AppState {
@@ -85,6 +86,7 @@ impl AppState {
             active_room: RwLock::new(RoomProfile::default()),
             probe_player: LiveProbePlayer::new(),
             session: RwLock::new(setup_api::StudioSession::default()),
+            ab_session: RwLock::new(None),
         }
     }
 
@@ -120,6 +122,7 @@ impl AppState {
             active_room: RwLock::new(active_room),
             probe_player: LiveProbePlayer::new(),
             session: RwLock::new(sess),
+            ab_session: RwLock::new(None),
         }
     }
 }
@@ -399,6 +402,15 @@ pub fn build_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
             "/api/setup/import",
             post(setup_api::api_import_settings).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
+        .route(
+            "/api/setup/mic-cal",
+            post(setup_api::api_upload_mic_cal)
+                .delete(setup_api::api_delete_mic_cal)
+                .layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route("/api/ab/start", post(live_api::api_ab_start))
+        .route("/api/ab/listen", post(live_api::api_ab_listen))
+        .route("/api/ab/vote", post(live_api::api_ab_vote))
         .route("/api/runs", get(setup_api::api_list_runs))
         .route("/api/runs/:id/select", post(setup_api::api_select_run))
         .route("/api/runs/:id", delete(setup_api::api_delete_run))
@@ -1273,5 +1285,186 @@ Filter 3: OFF PK Fc 2500 Hz Gain 1.5 dB Q 2.0
 
         std::env::remove_var("OPENSCHROEDER_DATA_DIR");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ir_snr_and_trust_gate_reject_low_snr_and_unrepeatable_runs() {
+        let fs = 48_000u32;
+        let mut ir = vec![0.0_f64; fs as usize];
+        ir[4800] = 1.0;
+        // Inject tiny deterministic noise floor in the late tail (~-60 dB)
+        for (i, s) in ir.iter_mut().enumerate().skip(20_000) {
+            *s = 0.001 * ((i as f64) * 0.37).sin();
+        }
+        let snr = live_api::compute_ir_snr_db(&ir, 4800, fs);
+        assert!(snr > 50.0, "expected high IR SNR for clean spike, got {snr}");
+
+        let freqs = vec![100.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0];
+        let raw = vec![4.0, 3.0, 0.0, 0.0, -2.0, -3.0];
+        let target = vec![0.0; 6];
+        let corr = vec![0.5, 0.3, 0.0, 0.0, -0.2, -0.3];
+        let ver_good = vec![0.6, 0.4, 0.0, 0.0, -0.3, -0.4];
+
+        let m_low_snr = dsp_api::compute_measurement_metrics(
+            &freqs, &raw, &target, &corr, Some(&ver_good), Some(-30.0), Some(8.0), Some(0.5), false,
+        );
+        assert_eq!(m_low_snr.trust_status, "low_snr");
+        assert_eq!(m_low_snr.verification_significant, Some(false));
+
+        let m_unrep = dsp_api::compute_measurement_metrics(
+            &freqs, &raw, &target, &corr, Some(&ver_good), Some(-60.0), Some(42.0), Some(3.2), false,
+        );
+        assert_eq!(m_unrep.trust_status, "unrepeatable");
+        assert_eq!(m_unrep.verification_significant, Some(false));
+
+        let m_unconf = dsp_api::compute_measurement_metrics(
+            &freqs, &raw, &target, &corr, None, Some(-60.0), Some(42.0), None, false,
+        );
+        assert_eq!(m_unconf.trust_status, "unconfirmed");
+
+        let m_trusted = dsp_api::compute_measurement_metrics(
+            &freqs, &raw, &target, &corr, Some(&ver_good), Some(-60.0), Some(42.0), Some(0.5), false,
+        );
+        assert_eq!(m_trusted.trust_status, "trusted");
+        assert_eq!(m_trusted.verification_significant, Some(true));
+        assert!(m_trusted.verification_delta_db.unwrap() > 1.0);
+    }
+
+    #[tokio::test]
+    async fn mic_cal_upload_and_uncalibrated_phone_bass_gating() {
+        let _guard = TEST_DATA_DIR_LOCK.lock().await;
+        let tmp = std::env::temp_dir().join(format!(
+            "openschroeder_test_miccal_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("OPENSCHROEDER_DATA_DIR", &tmp);
+
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+        let pcm: Vec<f32> = (0..16384)
+            .map(|i| 0.05 * (2.0 * std::f32::consts::PI * 300.0 * i as f32 / 48_000.0).sin())
+            .collect();
+
+        // 1. Without .cal on bookshelf speakers (< 100 Hz), phone mic gates low bass >= 100 Hz.
+        let uncal = live_api::api_live_analyze_pcm(
+            State(state.clone()),
+            Json(live_api::AnalyzePcmRequest {
+                sample_rate: 48_000,
+                mode: "mmm".to_string(),
+                pcm_mic: pcm.clone(),
+                pcm_ref: None,
+                voice_dsp_disabled: true,
+                is_verification: false,
+                silence_s: None,
+            }),
+        )
+        .await
+        .expect("uncalibrated phone analyze_pcm")
+        .0;
+        assert!(uncal.freqs_hz[0] >= 99.0, "expected >= 100 Hz gate, got {}", uncal.freqs_hz[0]);
+        assert!(uncal.scan.metrics.as_ref().unwrap().uncalibrated_low_bass);
+
+        // 2. Upload valid UMIK-style .cal text -> unlocks < 100 Hz full bass correction.
+        let cal_txt = "\
+\"Sens Factor =-1.0dB\"
+20.0 -2.5
+40.0 -1.0
+60.0 -0.4
+100.0 0.0
+250.0 0.2
+1000.0 0.0
+4000.0 0.5
+10000.0 1.2
+";
+        let cal = setup_api::api_upload_mic_cal(
+            State(state.clone()),
+            Json(setup_api::MicCalUploadRequest {
+                filename: "umik1.cal".to_string(),
+                content: cal_txt.to_string(),
+            }),
+        )
+        .await
+        .expect("mic cal upload should succeed")
+        .0;
+        assert_eq!(cal.points.len(), 8);
+
+        let cal_resp = live_api::api_live_analyze_pcm(
+            State(state.clone()),
+            Json(live_api::AnalyzePcmRequest {
+                sample_rate: 48_000,
+                mode: "mmm".to_string(),
+                pcm_mic: pcm,
+                pcm_ref: None,
+                voice_dsp_disabled: true,
+                is_verification: false,
+                silence_s: None,
+            }),
+        )
+        .await
+        .expect("calibrated phone analyze_pcm")
+        .0;
+        assert!(cal_resp.freqs_hz[0] < 90.0, "calibrated mic should unlock < 90 Hz, got {}", cal_resp.freqs_hz[0]);
+        assert!(!cal_resp.scan.metrics.as_ref().unwrap().uncalibrated_low_bass);
+
+        let _ = setup_api::api_delete_mic_cal(State(state.clone())).await;
+        assert!(state.session.read().await.mic_cal.is_none());
+
+        std::env::remove_var("OPENSCHROEDER_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn blind_ab_session_runs_five_trials_and_computes_binomial_p() {
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+        let started = live_api::api_ab_start(
+            State(state.clone()),
+            Json(live_api::AbStartRequest {
+                mode: Some("stem".to_string()),
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(started.mode, "stem");
+        assert_eq!(started.total_trials, 5);
+        assert_eq!(started.current_trial, 1);
+
+        let mut last_vote = None;
+        for trial in 1..=5 {
+            let a = live_api::api_ab_listen(
+                State(state.clone()),
+                Json(live_api::AbListenRequest { choice: "A".to_string() }),
+            )
+            .await
+            .expect("listen A")
+            .0;
+            assert_eq!(a.trial, trial);
+            assert!(a.stem_url.as_deref().unwrap().contains("/api/audio/stem/"));
+
+            let b = live_api::api_ab_listen(
+                State(state.clone()),
+                Json(live_api::AbListenRequest { choice: "B".to_string() }),
+            )
+            .await
+            .expect("listen B")
+            .0;
+            assert_ne!(a.stem_url, b.stem_url, "A and B must play opposite variants");
+
+            let pref = if trial == 1 { "same" } else { "A" };
+            let v = live_api::api_ab_vote(
+                State(state.clone()),
+                Json(live_api::AbVoteRequest { preferred: pref.to_string() }),
+            )
+            .await
+            .expect("vote")
+            .0;
+            last_vote = Some(v);
+        }
+
+        let done = last_vote.unwrap();
+        assert!(done.finished);
+        assert_eq!(done.ties, 1);
+        assert_eq!(done.filtered_wins + done.raw_wins, 4);
+        assert!(done.p_value.is_some());
+        assert!(done.verdict.is_some());
     }
 }

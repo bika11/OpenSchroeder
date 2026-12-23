@@ -166,6 +166,20 @@ pub struct MeasurementMetrics {
     pub noise_floor_dbfs: Option<f64>,
     pub snr_db: Option<f64>,
     pub repeatability_rms_db: Option<f64>,
+    #[serde(default = "default_trust_status")]
+    pub trust_status: String,
+    #[serde(default)]
+    pub trust_note: String,
+    #[serde(default)]
+    pub verification_delta_db: Option<f64>,
+    #[serde(default)]
+    pub verification_significant: Option<bool>,
+    #[serde(default)]
+    pub uncalibrated_low_bass: bool,
+}
+
+fn default_trust_status() -> String {
+    "unconfirmed".to_string()
 }
 
 fn median_val(vals: &[f64]) -> f64 {
@@ -233,6 +247,7 @@ pub fn compute_measurement_metrics(
     noise_floor_dbfs: Option<f64>,
     snr_db: Option<f64>,
     repeatability_rms_db: Option<f64>,
+    uncalibrated_low_bass: bool,
 ) -> MeasurementMetrics {
     let f_min_hz = freqs_hz.first().copied().unwrap_or(0.0);
     let f_max_hz = freqs_hz.last().copied().unwrap_or(0.0);
@@ -255,10 +270,42 @@ pub fn compute_measurement_metrics(
         }
     }
 
+    let (trust_status, trust_note) = if snr_db.is_some_and(|s| s < 20.0) {
+        (
+            "low_snr".to_string(),
+            "Signal was too close to room noise — wait for a quiet moment or raise volume slightly."
+                .to_string(),
+        )
+    } else if repeatability_rms_db.is_some_and(|r| r > 1.5) {
+        (
+            "unrepeatable".to_string(),
+            "Back-to-back sweeps differed by more than 1.5 dB — keep the mic still and quiet the room."
+                .to_string(),
+        )
+    } else if repeatability_rms_db.is_none() && snr_db.is_some() {
+        (
+            "unconfirmed".to_string(),
+            "Run one more sweep right away to confirm repeatability (target <= 1.5 dB)."
+                .to_string(),
+        )
+    } else {
+        (
+            "trusted".to_string(),
+            "Clean signal and tight repeatability — safe to trust these numbers.".to_string(),
+        )
+    };
+
+    let rms_before_r = round2(rms_before);
+    let verification_delta_db = rms_ver.map(|v| round2(rms_before_r - v));
+    let verification_significant = verification_delta_db.map(|delta| {
+        let margin = repeatability_rms_db.unwrap_or(1.0).max(1.0);
+        delta > margin && trust_status != "low_snr" && trust_status != "unrepeatable"
+    });
+
     MeasurementMetrics {
         f_min_hz: round2(f_min_hz),
         f_max_hz: round2(f_max_hz),
-        rms_error_before_db: round2(rms_before),
+        rms_error_before_db: rms_before_r,
         rms_error_predicted_db: round2(rms_pred),
         rms_error_verified_db: rms_ver,
         worst_peak_db: round2(worst_peak_db),
@@ -268,6 +315,11 @@ pub fn compute_measurement_metrics(
         noise_floor_dbfs: noise_floor_dbfs.map(round2),
         snr_db: snr_db.map(round2),
         repeatability_rms_db: repeatability_rms_db.map(round2),
+        trust_status,
+        trust_note,
+        verification_delta_db,
+        verification_significant,
+        uncalibrated_low_bass,
     }
 }
 
@@ -649,6 +701,7 @@ pub fn re_solve_scan_for_taste(
     let prev_nf = existing.metrics.as_ref().and_then(|m| m.noise_floor_dbfs);
     let prev_snr = existing.metrics.as_ref().and_then(|m| m.snr_db);
     let prev_rep = existing.metrics.as_ref().and_then(|m| m.repeatability_rms_db);
+    let prev_uncal = existing.metrics.as_ref().map(|m| m.uncalibrated_low_bass).unwrap_or(false);
     updated.metrics = Some(compute_measurement_metrics(
         freqs,
         mag_db,
@@ -658,6 +711,7 @@ pub fn re_solve_scan_for_taste(
         prev_nf,
         prev_snr,
         prev_rep,
+        prev_uncal,
     ));
 
     Ok((updated, corr))
@@ -957,6 +1011,7 @@ pub fn run_virtual_scan(
             None,
             None,
             None,
+            false,
         );
         let resp = VirtualScanResponse {
             data_source: "simulated_demo".to_string(),

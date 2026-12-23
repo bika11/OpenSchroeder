@@ -108,6 +108,8 @@ async function loadSession() {
     if (sess.imported_eq) {
       $("importSummary").textContent = sess.imported_eq.summary;
     }
+    applyMicCalUI(sess.mic_cal || null);
+    applyPlaybackSourceUI(sess.playback_source || "laptop");
     renderRunsList();
     const activeRun = state.runs.find((r) => r.id === state.activeRunId);
     if (activeRun && activeRun.scan) {
@@ -148,6 +150,63 @@ function toggleDialVisibility(spkType) {
   $("currentDialsBox").hidden = isLaptop;
   $("dialsInputsRow").hidden = isLaptop || !$("hasToneControls").checked;
   $("subInputsRow").hidden = !hasSub;
+}
+
+function applyMicCalUI(cal) {
+  if (cal) {
+    $("micCalSummary").textContent = cal.summary;
+    $("btnClearMicCal").hidden = false;
+  } else {
+    $("micCalSummary").textContent = "Uncalibrated mic — phone sweeps skip bass below 100 Hz.";
+    $("btnClearMicCal").hidden = true;
+  }
+}
+
+function getPlaybackSource() {
+  return document.querySelector(".src-chip.is-active")?.dataset.src || "laptop";
+}
+
+function applyPlaybackSourceUI(source) {
+  const src = source === "external_analog" ? "external_analog" : "laptop";
+  document.querySelectorAll(".src-chip").forEach((b) => {
+    b.classList.toggle("is-active", b.dataset.src === src);
+  });
+  const isAnalog = src === "external_analog";
+  if ($("analogGuidanceBox")) $("analogGuidanceBox").hidden = !isAnalog;
+  if ($("applySourceNote")) {
+    $("applySourceNote").textContent = isAnalog
+      ? "Optional: this filter only applies to music played from this laptop (not external analog inputs)."
+      : "Instantly routes laptop audio through your measured filter with no restart. Turn it off anytime to restore unmodified speakers.";
+  }
+  if ($("verifyPromptText")) {
+    $("verifyPromptText").textContent = isAnalog
+      ? "After adjusting your amp dials or moving your speakers, run one more sweep to verify the physical change."
+      : "With the filter live, run one more sweep to compare your real room before and after.";
+  }
+  if ($("btnVerifyAfter")) {
+    $("btnVerifyAfter").textContent = isAnalog
+      ? "🎯 Measure Again After Physical Change"
+      : "🎯 Measure Again With Filter ON";
+  }
+}
+
+async function handleMicCalUpload(file) {
+  if (!file) return;
+  $("micCalSummary").textContent = "Reading calibration file...";
+  try {
+    const content = await file.text();
+    const cal = await postJson("/api/setup/mic-cal", { filename: file.name, content });
+    if (state.session) state.session.mic_cal = cal;
+    applyMicCalUI(cal);
+  } catch (err) {
+    $("micCalSummary").textContent = `Could not load calibration: ${err.message}`;
+  }
+}
+
+async function clearMicCal() {
+  await fetch("/api/setup/mic-cal", { method: "DELETE" });
+  if (state.session) state.session.mic_cal = null;
+  applyMicCalUI(null);
 }
 
 // ---------------------------------------------------------------------------
@@ -225,6 +284,7 @@ async function saveSetup(includeDims = false) {
   const spkType = document.querySelector(".spk-chip.is-active")?.dataset.spk ?? "bookshelf";
   const body = {
     speaker_type: spkType,
+    playback_source: getPlaybackSource(),
     gear_notes: $("gearNotesInput").value.trim(),
     current_dials: {
       has_tone_controls: $("hasToneControls").checked,
@@ -308,10 +368,17 @@ function renderRunsList() {
 
     if (m.repeatability_rms_db != null) {
       const badge = document.createElement("span");
-      const cls = m.repeatability_rms_db <= 2.0 ? "rep-good" : m.repeatability_rms_db <= 4.0 ? "rep-warn" : "rep-bad";
+      const cls = m.repeatability_rms_db <= 1.5 ? "rep-good" : m.repeatability_rms_db <= 3.0 ? "rep-warn" : "rep-bad";
       badge.className = `rep-badge ${cls}`;
       badge.textContent = `Repeat ±${m.repeatability_rms_db.toFixed(1)} dB`;
       main.appendChild(badge);
+    }
+    if (m.trust_status) {
+      const tb = document.createElement("span");
+      tb.className = `trust-badge trust-${m.trust_status}`;
+      tb.textContent = trustLabel(m.trust_status);
+      tb.title = m.trust_note || "";
+      main.appendChild(tb);
     }
 
     const actions = document.createElement("div");
@@ -472,21 +539,36 @@ async function runPhoneSweep(isVerification = false) {
   }
 }
 
-async function runLaptopSweep(keepFilterActive = false) {
+function trustLabel(status) {
+  switch (status) {
+    case "trusted": return "Trusted";
+    case "unconfirmed": return "Run 2nd Sweep";
+    case "low_snr": return "Too Noisy";
+    case "unrepeatable": return "Not Repeatable";
+    default: return "Unchecked";
+  }
+}
+
+async function runLaptopSweep(keepFilterActive = false, isVerification = false) {
   const btn = $("btnLaptopSweep");
   const note = $("measureNote");
   btn.disabled = true;
-  $("captureStatus").textContent = keepFilterActive ? "Verifying live..." : "Running sweep...";
+  const verifyMode = Boolean(keepFilterActive || isVerification);
+  $("captureStatus").textContent = verifyMode ? "Verifying live..." : "Running sweep...";
   note.textContent = "Measuring 0.8 s silence floor + 2.5 s deterministic sweep on laptop...";
   try {
-    const resp = await postJson("/api/live/capture-sweep", { keep_filter_active: Boolean(keepFilterActive) });
+    const resp = await postJson("/api/live/capture-sweep", {
+      keep_filter_active: Boolean(keepFilterActive),
+      is_verification: Boolean(isVerification),
+    });
     applyScan(resp.scan);
     await refreshRuns();
     $("capturePct").textContent = "100%";
     $("captureRingArc").style.strokeDashoffset = "0";
-    $("captureStatus").textContent = keepFilterActive ? "Verified live!" : "Sweep saved!";
-    note.textContent = resp.message;
-    if (keepFilterActive) $("verifyNote").textContent = resp.message;
+    $("captureStatus").textContent = verifyMode ? "Verified live!" : "Sweep saved!";
+    const m = resp.scan?.metrics || {};
+    note.textContent = m.trust_note ? `${resp.message} ${m.trust_note}` : resp.message;
+    if (verifyMode) $("verifyNote").textContent = m.trust_note ? `${resp.message} ${m.trust_note}` : resp.message;
   } catch (err) {
     note.textContent = `Laptop sweep failed: ${err.message}`;
   } finally {
@@ -551,14 +633,35 @@ function applyScan(scan) {
   $("metricNoiseSub").textContent =
     m.noise_floor_dbfs != null ? `Noise floor: ${m.noise_floor_dbfs.toFixed(1)} dBFS` : "Noise floor: —";
 
-  $("metricFilterCost").textContent = `${(scan.biquads || []).length} bands · ${scan.preamp_db.toFixed(1)} dB`;
-  $("metricRangeSub").textContent =
-    m.f_min_hz != null ? `Range: ${Math.round(m.f_min_hz)}–${Math.round(m.f_max_hz)} Hz` : "—";
+  $("metricFilterCost").textContent = `Filter cost: ${(scan.biquads || []).length} bands · ${scan.preamp_db.toFixed(1)} dB headroom · Range ${m.f_min_hz != null ? `${Math.round(m.f_min_hz)}–${Math.round(m.f_max_hz)} Hz` : "—"}`;
+  $("metricTrustStatus").textContent = m.trust_status ? trustLabel(m.trust_status) : "Unchecked";
+  $("metricTrustNote").textContent = m.trust_note || "Run two sweeps to verify repeatability.";
+  $("uncalBassBanner").hidden = !m.uncalibrated_low_bass;
 
-  // Verify proof box
+  // Verify proof box + honest significance verdict
   $("proofBeforeDb").textContent = m.rms_error_before_db != null ? `±${m.rms_error_before_db.toFixed(1)} dB` : "—";
   $("proofPredDb").textContent = m.rms_error_predicted_db != null ? `±${m.rms_error_predicted_db.toFixed(1)} dB` : "—";
   $("proofVerifiedDb").textContent = m.rms_error_verified_db != null ? `±${m.rms_error_verified_db.toFixed(1)} dB` : "Run verify sweep";
+  const vv = $("verifyVerdict");
+  vv.classList.remove("is-good", "is-warn");
+  if (m.rms_error_verified_db != null) {
+    vv.hidden = false;
+    const delta = m.verification_delta_db ?? (m.rms_error_before_db - m.rms_error_verified_db);
+    if (m.verification_significant) {
+      vv.classList.add("is-good");
+      vv.textContent = `Verified real improvement: ${delta.toFixed(1)} dB closer to target (larger than run-to-run variation).`;
+    } else {
+      vv.classList.add("is-warn");
+      const why = m.trust_status === "low_snr"
+        ? "signal was too close to room noise"
+        : m.trust_status === "unrepeatable"
+        ? "back-to-back sweeps differed too much"
+        : `change (${delta >= 0 ? "+" : ""}${delta.toFixed(1)} dB) is within normal run-to-run variation`;
+      vv.textContent = `Inconclusive — ${why}. Quiet the room and re-verify before trusting this change.`;
+    }
+  } else {
+    vv.hidden = true;
+  }
 
   // Filter table
   const tbody = $("filterTableBody");
@@ -696,10 +799,59 @@ async function bypassPipeWire() {
 
 async function runVerifyAfter() {
   if (!state.scan || state.scan.is_simulated) return;
+  const isAnalog = getPlaybackSource() === "external_analog";
   if (state.scan.data_source === "measured_laptop_sweep") {
-    await runLaptopSweep(true);
+    await runLaptopSweep(!isAnalog, true);
   } else {
     await runPhoneSweep(true);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Blind A/B Listening Test (5 Randomized Trials)
+// ---------------------------------------------------------------------------
+async function abStart() {
+  const isAnalog = getPlaybackSource() === "external_analog";
+  const mode = isAnalog ? "stem" : undefined;
+  const res = await postJson("/api/ab/start", mode ? { mode } : {});
+  $("abProgressBadge").textContent = `Trial ${res.current_trial} / ${res.total_trials}`;
+  $("btnAbListenA").disabled = false;
+  $("btnAbListenB").disabled = false;
+  $("btnAbListenA").classList.remove("is-ab-active");
+  $("btnAbListenB").classList.remove("is-ab-active");
+  $("abVoteRow").hidden = false;
+  $("abVerdictBox").hidden = true;
+  $("abAudioPlayer").hidden = res.mode !== "stem";
+}
+
+async function abListen(choice) {
+  const res = await postJson("/api/ab/listen", { choice });
+  $("btnAbListenA").classList.toggle("is-ab-active", choice === "A");
+  $("btnAbListenB").classList.toggle("is-ab-active", choice === "B");
+  if (res.stem_url) {
+    const player = $("abAudioPlayer");
+    player.hidden = false;
+    player.src = res.stem_url;
+    player.play().catch(() => {});
+  }
+}
+
+async function abVote(preferred) {
+  const res = await postJson("/api/ab/vote", { preferred });
+  $("btnAbListenA").classList.remove("is-ab-active");
+  $("btnAbListenB").classList.remove("is-ab-active");
+  if (res.finished) {
+    $("abProgressBadge").textContent = "Complete";
+    $("btnAbListenA").disabled = true;
+    $("btnAbListenB").disabled = true;
+    $("abVoteRow").hidden = true;
+    const box = $("abVerdictBox");
+    box.hidden = false;
+    box.classList.remove("is-good", "is-warn");
+    box.classList.add(res.p_value != null && res.p_value < 0.05 && res.filtered_wins > res.raw_wins ? "is-good" : "is-warn");
+    box.textContent = res.verdict || "Test finished.";
+  } else {
+    $("abProgressBadge").textContent = `Trial ${res.current_trial} / ${res.total_trials}`;
   }
 }
 
@@ -795,11 +947,19 @@ function initEvents() {
 
   $("photoInput").addEventListener("change", (e) => handlePhotoUpload(e.target.files?.[0]));
   $("importInput").addEventListener("change", (e) => handleImportFile(e.target.files?.[0]));
+  $("micCalInput").addEventListener("change", (e) => handleMicCalUpload(e.target.files?.[0]));
+  $("btnClearMicCal").addEventListener("click", clearMicCal);
   $("hasToneControls").addEventListener("change", () => toggleDialVisibility());
   document.querySelectorAll(".spk-chip").forEach((btn) => {
     btn.addEventListener("click", () => {
       document.querySelectorAll(".spk-chip").forEach((b) => b.classList.toggle("is-active", b === btn));
       toggleDialVisibility(btn.dataset.spk);
+      saveSetup(false);
+    });
+  });
+  document.querySelectorAll(".src-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      applyPlaybackSourceUI(btn.dataset.src);
       saveSetup(false);
     });
   });
@@ -809,6 +969,13 @@ function initEvents() {
   $("btnBrowserMic").addEventListener("click", () => runPhoneSweep(false));
   $("btnLaptopSweep").addEventListener("click", () => runLaptopSweep(false));
   $("btnVerifyAfter").addEventListener("click", runVerifyAfter);
+
+  $("btnAbStart").addEventListener("click", abStart);
+  $("btnAbListenA").addEventListener("click", () => abListen("A"));
+  $("btnAbListenB").addEventListener("click", () => abListen("B"));
+  $("btnAbPreferA").addEventListener("click", () => abVote("A"));
+  $("btnAbSame").addEventListener("click", () => abVote("same"));
+  $("btnAbPreferB").addEventListener("click", () => abVote("B"));
 
   $("targetBassSlider").addEventListener("input", (e) => {
     $("targetBassVal").textContent = `${parseFloat(e.target.value) >= 0 ? "+" : ""}${parseFloat(e.target.value).toFixed(1)}`;

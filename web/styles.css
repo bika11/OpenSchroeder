@@ -1782,3 +1782,63 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* Trust Gates, Analog Guidance, Uncalibrated Banner & Blind A/B */
+.trust-badge {
+  display: inline-block;
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  margin-left: 6px;
+}
+.trust-trusted { background: rgba(74, 222, 128, 0.16); color: #4ade80; }
+.trust-unconfirmed { background: rgba(245, 166, 35, 0.16); color: #f5a623; }
+.trust-low_snr, .trust-unrepeatable { background: rgba(248, 113, 113, 0.18); color: #f87171; }
+
+.uncal-banner {
+  margin: 0 0 14px;
+  padding: 10px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(245, 166, 35, 0.38);
+  background: rgba(245, 166, 35, 0.08);
+  color: #fde68a;
+  font-size: 0.82rem;
+}
+
+.analog-guidance-box {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(45, 212, 191, 0.32);
+  background: rgba(45, 212, 191, 0.07);
+  font-size: 0.82rem;
+  line-height: 1.45;
+}
+.analog-guidance-box strong { display: block; margin-bottom: 4px; color: var(--teal); }
+.analog-guidance-box p { margin: 0; color: var(--text-muted); }
+
+.verify-verdict {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+}
+.verify-verdict.is-good {
+  border-color: rgba(74, 222, 128, 0.42);
+  background: rgba(74, 222, 128, 0.1);
+  color: #86efac;
+}
+.verify-verdict.is-warn {
+  border-color: rgba(245, 166, 35, 0.42);
+  background: rgba(245, 166, 35, 0.1);
+  color: #fde68a;
+}
+.btn-ghost.is-ab-active {
+  border-color: var(--teal);
+  color: var(--teal);
+  background: var(--teal-soft);
+}

@@ -41,7 +41,7 @@ use crate::dsp_api::{
     run_virtual_scan, ActionPlan, BsrRattleSummary, EarlyReflectionSummary, MagicModeSummary,
     RoomProfile, RoomSummary, VirtualScanRequest, VirtualScanResponse,
 };
-use crate::setup_api::{record_saved_run, save_studio_session};
+use crate::setup_api::{apply_mic_cal, record_saved_run, save_studio_session, MicCalibration};
 use crate::{AppState, AudioBackendMode};
 
 /// Deterministic Novak ESS probe shared by both laptop sweep and phone-mic sweep.
@@ -75,19 +75,62 @@ fn compute_level_dbfs(samples: &[f64]) -> (f64, f64) {
     if samples.is_empty() {
         return (-96.0, -96.0);
     }
+    let mean = samples.iter().copied().sum::<f64>() / samples.len() as f64;
     let mut sum_sq = 0.0_f64;
     let mut peak = 0.0_f64;
     for &s in samples {
-        let a = s.abs();
+        let ac = s - mean;
+        let a = ac.abs();
         if a > peak {
             peak = a;
         }
-        sum_sq += s * s;
+        sum_sq += ac * ac;
     }
     let rms = (sum_sq / samples.len() as f64).sqrt();
     let rms_db = 20.0 * rms.max(1e-5).log10();
     let peak_db = 20.0 * peak.max(1e-5).log10();
     (round2(rms_db), round2(peak_db))
+}
+
+/// True deconvolved impulse-response peak-to-late-noise-floor ratio (dB).
+pub fn compute_ir_snr_db(ir: &[f64], peak_idx: usize, fs: u32) -> f64 {
+    if ir.is_empty() || fs == 0 {
+        return 0.0;
+    }
+    let pk_i = peak_idx.min(ir.len() - 1);
+    let peak_abs = ir[pk_i].abs().max(1e-9);
+    let fs_f = fs as f64;
+    let w_start = (pk_i + (0.35 * fs_f) as usize).min(ir.len());
+    let w_end = (pk_i + (0.85 * fs_f) as usize).min(ir.len());
+
+    let noise_slice: Vec<f64> = if w_end.saturating_sub(w_start) >= 256 {
+        ir[w_start..w_end].to_vec()
+    } else {
+        let excl_start = pk_i.saturating_sub((0.05 * fs_f) as usize);
+        let excl_end = (pk_i + (0.25 * fs_f) as usize).min(ir.len());
+        let tail_start = (ir.len() * 4) / 5;
+        ir[tail_start..]
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &v)| {
+                let idx = tail_start + i;
+                if idx < excl_start || idx >= excl_end {
+                    Some(v)
+                } else {
+                    None
+                }
+            })
+            .collect()
+    };
+
+    if noise_slice.len() < 16 {
+        return 0.0;
+    }
+    let mean = noise_slice.iter().copied().sum::<f64>() / noise_slice.len() as f64;
+    let tail_rms = (noise_slice.iter().map(|&v| (v - mean) * (v - mean)).sum::<f64>()
+        / noise_slice.len() as f64)
+        .sqrt();
+    round2((20.0 * (peak_abs / tail_rms.max(1e-9)).log10()).clamp(0.0, 90.0))
 }
 
 fn build_scan_from_curve(
@@ -521,6 +564,8 @@ pub struct CaptureSweepRequest {
     pub drift_ppm: f64,
     #[serde(default)]
     pub keep_filter_active: bool,
+    #[serde(default)]
+    pub is_verification: bool,
 }
 
 fn default_true() -> bool {
@@ -625,15 +670,17 @@ pub async fn api_live_capture_sweep(
 
     // Pause live EQ before measuring the raw room (unless running a post-EQ verification pass).
     let keep_filter = req.keep_filter_active;
+    let is_verify = keep_filter || req.is_verification;
     if !keep_filter && pipewire_correction_status().live_active {
         let _ = tokio::task::spawn_blocking(bypass_pipewire_correction).await;
     }
 
-    let existing_baseline = if keep_filter {
+    let existing_baseline = if is_verify {
         state.last_scan.read().await.clone()
     } else {
         None
     };
+    let mic_cal = state.session.read().await.mic_cal.clone();
 
     // Live hardware cpal duplex capture
     let in_dev = req.input_device.clone();
@@ -660,11 +707,13 @@ pub async fn api_live_capture_sweep(
             return Err("Audio capture ended slightly early — wait a moment and try the sweep again.".to_string());
         }
 
-        let quiet_end = ((0.65 * cap.sample_rate as f64) as usize).min(cap.samples.len() / 3);
-        let (noise_floor_dbfs, _) = compute_level_dbfs(&cap.samples[..quiet_end]);
+        let quiet_start = ((0.15 * cap.sample_rate as f64) as usize).min(cap.samples.len() / 4);
+        let quiet_end = ((0.70 * cap.sample_rate as f64) as usize)
+            .min(cap.samples.len() / 2)
+            .max(quiet_start);
+        let (noise_floor_dbfs, _) = compute_level_dbfs(&cap.samples[quiet_start..quiet_end]);
         let sweep_audio = &cap.samples[silence_len.min(cap.samples.len())..];
         let (rms_dbfs, peak_dbfs) = compute_level_dbfs(sweep_audio);
-        let snr_db = round2((rms_dbfs - noise_floor_dbfs).max(0.0));
 
         let (aligned, drift_info) = estimate_and_correct_drift(sweep_audio, &tx_meta, cap.sample_rate);
         // Reject implausible sync locks (e.g., reflection locking > 500 ppm on single-device loopback).
@@ -683,6 +732,7 @@ pub async fn api_live_capture_sweep(
             let (ir_out, pk) = deconvolve_ess(sweep_audio, &inv);
             (sweep_audio.to_vec(), None, ir_out, pk)
         };
+        let snr_db = compute_ir_snr_db(&ir, peak_idx, cap.sample_rate);
 
         let freqs = log_freqs(96, f_min, 16_000.0);
         let h_fdw = openschroeder_core::drc::fdw_response(
@@ -705,7 +755,13 @@ pub async fn api_live_capture_sweep(
             m.sort_by(|a, b| a.total_cmp(b));
             m.get(m.len() / 2).copied().unwrap_or(0.0)
         };
-        let mag_db: Vec<f64> = raw_db.iter().map(|v| (v - median).clamp(-24.0, 18.0)).collect();
+        let mut mag_db: Vec<f64> = raw_db.iter().map(|v| (v - median).clamp(-24.0, 18.0)).collect();
+        if let Some(ref cal) = mic_cal {
+            apply_mic_cal(&freqs, &mut mag_db, cal);
+            for v in &mut mag_db {
+                *v = v.clamp(-24.0, 18.0);
+            }
+        }
         let target = taste.evaluate_curve_db(&freqs);
         let (_off, anchored, _pa) = anchor_target_curve(&freqs, &mag_db, &target, None, 4.0, 1.0)
             .map_err(|e| e.to_string())?;
@@ -809,6 +865,8 @@ pub async fn api_live_capture_sweep(
             "Captured, but volume was a bit loud — turn down slightly and try again for best results.".to_string()
         } else if keep_filter {
             format!("Verified live through active filter on '{}' -> '{}'.", cap.output_device, cap.input_device)
+        } else if is_verify {
+            format!("Verified room change (SNR {snr_db:.1} dB) on '{}' -> '{}'.", cap.output_device, cap.input_device)
         } else {
             format!("Live sweep complete (SNR {snr_db:.1} dB) on '{}' -> '{}'.", cap.output_device, cap.input_device)
         };
@@ -842,6 +900,7 @@ pub async fn api_live_capture_sweep(
             Some(noise_floor_dbfs),
             Some(snr_db),
             None,
+            false,
         ));
 
         let mut maybe_updated_corr = Some(corr.clone());
@@ -852,6 +911,7 @@ pub async fn api_live_capture_sweep(
                 let prev_rep = baseline.metrics.as_ref().and_then(|m| m.repeatability_rms_db);
                 let prev_nf = baseline.metrics.as_ref().and_then(|m| m.noise_floor_dbfs).or(Some(noise_floor_dbfs));
                 let prev_snr = baseline.metrics.as_ref().and_then(|m| m.snr_db).or(Some(snr_db));
+                let prev_uncal = baseline.metrics.as_ref().map(|m| m.uncalibrated_low_bass).unwrap_or(false);
                 baseline.verified_mag_db = Some(ver_rounded.clone());
                 baseline.verified_score_after = Some(ver_score);
                 baseline.verified_source = Some("measured_laptop_sweep".to_string());
@@ -864,6 +924,7 @@ pub async fn api_live_capture_sweep(
                     prev_nf,
                     prev_snr,
                     prev_rep,
+                    prev_uncal,
                 ));
                 scan = baseline;
                 maybe_updated_corr = None;
@@ -911,7 +972,7 @@ pub async fn api_live_capture_sweep(
     .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
 
     let mut resp = resp;
-    if !keep_filter {
+    if !is_verify {
         let mut sess = state.session.write().await;
         let saved = record_saved_run(
             &mut sess,
@@ -999,13 +1060,14 @@ pub async fn api_live_analyze_pcm(
 
     let taste = *state.active_taste.read().await;
     let room = state.active_room.read().await.clone();
+    let mic_cal = state.session.read().await.mic_cal.clone();
     let existing_baseline = if req.is_verification {
         state.last_scan.read().await.clone()
     } else {
         None
     };
 
-    let (mut resp, mut scan, corr) = tokio::task::spawn_blocking(move || analyze_pcm_inner(&req, &taste, &room))
+    let (mut resp, mut scan, corr) = tokio::task::spawn_blocking(move || analyze_pcm_inner(&req, &taste, &room, mic_cal.as_ref()))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -1017,6 +1079,7 @@ pub async fn api_live_analyze_pcm(
             let prev_nf = baseline.metrics.as_ref().and_then(|m| m.noise_floor_dbfs);
             let prev_snr = baseline.metrics.as_ref().and_then(|m| m.snr_db);
             let prev_rep = baseline.metrics.as_ref().and_then(|m| m.repeatability_rms_db);
+            let prev_uncal = baseline.metrics.as_ref().map(|m| m.uncalibrated_low_bass).unwrap_or(false);
             baseline.verified_mag_db = Some(ver_rounded.clone());
             baseline.verified_score_after = Some(ver_score);
             baseline.verified_source = Some(resp.scan.data_source.clone());
@@ -1029,6 +1092,7 @@ pub async fn api_live_analyze_pcm(
                 prev_nf,
                 prev_snr,
                 prev_rep,
+                prev_uncal,
             ));
             scan = baseline.clone();
             resp.scan = baseline;
@@ -1072,6 +1136,7 @@ fn analyze_pcm_inner(
     req: &AnalyzePcmRequest,
     taste: &TasteParams,
     room: &RoomProfile,
+    mic_cal: Option<&MicCalibration>,
 ) -> Result<(AnalyzePcmResponse, VirtualScanResponse, CanonicalCorrection), String> {
     let fs = req.sample_rate.clamp(8_000, 192_000);
     let mic: Vec<f64> = req.pcm_mic.iter().map(|&v| v as f64).collect();
@@ -1084,7 +1149,7 @@ fn analyze_pcm_inner(
         (None, &mic[..])
     };
     let (rms_dbfs, peak_dbfs) = compute_level_dbfs(signal_slice);
-    let snr_opt = noise_floor_opt.map(|nf| round2((rms_dbfs - nf).max(0.0)));
+    let mut snr_opt = noise_floor_opt.map(|nf| round2((rms_dbfs - nf).max(0.0)));
     let ref_opt: Option<Vec<f64>> = req
         .pcm_ref
         .as_ref()
@@ -1099,7 +1164,17 @@ fn analyze_pcm_inner(
         );
     }
 
-    let f_min = room.speaker_f_min_hz();
+    let base_f_min = room.speaker_f_min_hz();
+    let uncalibrated_low_bass = mic_cal.is_none() && base_f_min < 100.0;
+    let f_min = if uncalibrated_low_bass {
+        warnings.push(
+            "Uncalibrated phone mic: bass below 100 Hz is skipped. Upload a mic .cal file in Step 1 for full bass correction."
+                .to_string(),
+        );
+        base_f_min.max(100.0)
+    } else {
+        base_f_min
+    };
     let nfft = if signal_slice.len() >= 4096 { 2048 } else { 1024 };
 
     let mut data_source = "measured_phone_mic".to_string();
@@ -1138,6 +1213,7 @@ fn analyze_pcm_inner(
             };
 
             let grid = log_freqs(96, f_min, 16_000.0);
+            snr_opt = Some(compute_ir_snr_db(&ir, peak_idx, fs));
             let h_fdw = openschroeder_core::drc::fdw_response(&ir, peak_idx, fs as f64, &grid, 8.0, 0.25)
                 .map_err(|e| e.to_string())?;
             let raw_db: Vec<f64> = h_fdw.iter().map(|c| 20.0 * c.norm().max(1e-12).log10()).collect();
@@ -1249,7 +1325,13 @@ fn analyze_pcm_inner(
         s.sort_by(|a, b| a.total_cmp(b));
         s[s.len() / 2]
     };
-    let mag_norm: Vec<f64> = mag_db.iter().map(|&v| (v - offset).clamp(-24.0, 18.0)).collect();
+    let mut mag_norm: Vec<f64> = mag_db.iter().map(|&v| (v - offset).clamp(-24.0, 18.0)).collect();
+    if let Some(cal) = mic_cal {
+        apply_mic_cal(&freqs_hz, &mut mag_norm, cal);
+        for v in &mut mag_norm {
+            *v = v.clamp(-24.0, 18.0);
+        }
+    }
 
     let raw_target = taste.evaluate_curve_db(&freqs_hz);
     let (_off, anchored, _pa) = anchor_target_curve(&freqs_hz, &mag_norm, &raw_target, None, 4.0, 1.0)
@@ -1307,6 +1389,7 @@ fn analyze_pcm_inner(
         noise_floor_opt,
         snr_opt,
         None,
+        uncalibrated_low_bass,
     ));
 
     Ok((
@@ -1581,4 +1664,266 @@ pub async fn api_pipewire_bypass() -> Result<Json<PipeWireApplyStatus>, (StatusC
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(status))
+}
+
+// ---------------------------------------------------------------------------
+// 6. Blind A/B Listening Test (5 Trials, Exact Binomial p-Value)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct BlindAbSession {
+    pub session_id: String,
+    pub mode: String,
+    pub total_trials: usize,
+    pub current_trial: usize,
+    pub a_is_filtered: Vec<bool>,
+    pub filtered_wins: usize,
+    pub raw_wins: usize,
+    pub ties: usize,
+    pub listened_a: bool,
+    pub listened_b: bool,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct AbStartRequest {
+    pub mode: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AbStartResponse {
+    pub session_id: String,
+    pub mode: String,
+    pub total_trials: usize,
+    pub current_trial: usize,
+}
+
+pub async fn api_ab_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AbStartRequest>,
+) -> Json<AbStartResponse> {
+    let mode = match req.mode.as_deref() {
+        Some("pipewire") => "pipewire".to_string(),
+        Some("stem") => "stem".to_string(),
+        _ => {
+            if matches!(state.backend, AudioBackendMode::Live) {
+                "pipewire".to_string()
+            } else {
+                "stem".to_string()
+            }
+        }
+    };
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1);
+    let mut seed = nanos ^ ((std::process::id() as u64) << 16) ^ 0x9E37_79B9_7F4A_7C15;
+    let total_trials = 5;
+    let mut a_is_filtered = Vec::with_capacity(total_trials);
+    for _ in 0..total_trials {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        a_is_filtered.push(((seed >> 33) & 1) == 1);
+    }
+    let session_id = format!("ab_{nanos}");
+    let sess = BlindAbSession {
+        session_id: session_id.clone(),
+        mode: mode.clone(),
+        total_trials,
+        current_trial: 0,
+        a_is_filtered,
+        filtered_wins: 0,
+        raw_wins: 0,
+        ties: 0,
+        listened_a: false,
+        listened_b: false,
+    };
+    *state.ab_session.write().await = Some(sess);
+    Json(AbStartResponse {
+        session_id,
+        mode,
+        total_trials,
+        current_trial: 1,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AbListenRequest {
+    pub choice: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AbListenResponse {
+    pub active_label: String,
+    pub trial: usize,
+    pub mode: String,
+    pub stem_url: Option<String>,
+}
+
+pub async fn api_ab_listen(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AbListenRequest>,
+) -> Result<Json<AbListenResponse>, (StatusCode, String)> {
+    let label = req.choice.trim().to_ascii_uppercase();
+    if label != "A" && label != "B" {
+        return Err((StatusCode::BAD_REQUEST, "Choice must be 'A' or 'B'.".to_string()));
+    }
+    let (mode, trial_num, is_filtered) = {
+        let mut guard = state.ab_session.write().await;
+        let sess = guard
+            .as_mut()
+            .ok_or_else(|| (StatusCode::BAD_REQUEST, "No blind test in progress.".to_string()))?;
+        if sess.current_trial >= sess.total_trials {
+            return Err((StatusCode::BAD_REQUEST, "Blind test already finished.".to_string()));
+        }
+        let a_filt = sess.a_is_filtered[sess.current_trial];
+        let filt = if label == "A" { a_filt } else { !a_filt };
+        if label == "A" {
+            sess.listened_a = true;
+        } else {
+            sess.listened_b = true;
+        }
+        (sess.mode.clone(), sess.current_trial + 1, filt)
+    };
+
+    let stem_url = if mode == "pipewire" {
+        let corr = state
+            .last_correction
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(default_demo_correction);
+        tokio::task::spawn_blocking(move || {
+            if is_filtered {
+                apply_pipewire_correction(&corr)
+            } else {
+                bypass_pipewire_correction()
+            }
+        })
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        None
+    } else {
+        let variant = if is_filtered { "after" } else { "before" };
+        Some(format!("/api/audio/stem/walking_bass?variant={variant}"))
+    };
+
+    Ok(Json(AbListenResponse {
+        active_label: label,
+        trial: trial_num,
+        mode,
+        stem_url,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct AbVoteRequest {
+    pub preferred: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct AbVoteResponse {
+    pub finished: bool,
+    pub current_trial: usize,
+    pub total_trials: usize,
+    pub filtered_wins: usize,
+    pub raw_wins: usize,
+    pub ties: usize,
+    pub p_value: Option<f64>,
+    pub verdict: Option<String>,
+}
+
+pub async fn api_ab_vote(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AbVoteRequest>,
+) -> Result<Json<AbVoteResponse>, (StatusCode, String)> {
+    let pref = req.preferred.trim().to_ascii_lowercase();
+    if pref != "a" && pref != "b" && pref != "same" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "preferred must be 'A', 'B', or 'same'.".to_string(),
+        ));
+    }
+
+    let mut guard = state.ab_session.write().await;
+    let sess = guard
+        .as_mut()
+        .ok_or_else(|| (StatusCode::BAD_REQUEST, "No blind test in progress.".to_string()))?;
+    if sess.current_trial >= sess.total_trials {
+        return Err((StatusCode::BAD_REQUEST, "Blind test already finished.".to_string()));
+    }
+
+    let a_filt = sess.a_is_filtered[sess.current_trial];
+    match pref.as_str() {
+        "a" => {
+            if a_filt {
+                sess.filtered_wins += 1;
+            } else {
+                sess.raw_wins += 1;
+            }
+        }
+        "b" => {
+            if !a_filt {
+                sess.filtered_wins += 1;
+            } else {
+                sess.raw_wins += 1;
+            }
+        }
+        _ => sess.ties += 1,
+    }
+    sess.current_trial += 1;
+    sess.listened_a = false;
+    sess.listened_b = false;
+
+    let finished = sess.current_trial >= sess.total_trials;
+    if finished {
+        let decided = sess.filtered_wins + sess.raw_wins;
+        let p_value = if decided > 0 {
+            openschroeder_core::preference::abx_binomial_p(sess.filtered_wins, decided)
+                .ok()
+                .map(|p| (p * 10000.0).round() / 10000.0)
+        } else {
+            None
+        };
+        let verdict = if let Some(p) = p_value {
+            if sess.filtered_wins > sess.raw_wins && p < 0.05 {
+                format!(
+                    "Clear preference for the filtered sound ({}–{}, p = {p:.3}).",
+                    sess.filtered_wins, sess.raw_wins
+                )
+            } else if sess.raw_wins > sess.filtered_wins {
+                format!(
+                    "You preferred the unmodified sound ({} raw vs {} filtered).",
+                    sess.raw_wins, sess.filtered_wins
+                )
+            } else {
+                format!(
+                    "No clear preference yet ({} filtered, {} raw, {} tied).",
+                    sess.filtered_wins, sess.raw_wins, sess.ties
+                )
+            }
+        } else {
+            "No clear preference yet — all trials were marked the same.".to_string()
+        };
+        Ok(Json(AbVoteResponse {
+            finished: true,
+            current_trial: sess.total_trials,
+            total_trials: sess.total_trials,
+            filtered_wins: sess.filtered_wins,
+            raw_wins: sess.raw_wins,
+            ties: sess.ties,
+            p_value,
+            verdict: Some(verdict),
+        }))
+    } else {
+        Ok(Json(AbVoteResponse {
+            finished: false,
+            current_trial: sess.current_trial + 1,
+            total_trials: sess.total_trials,
+            filtered_wins: sess.filtered_wins,
+            raw_wins: sess.raw_wins,
+            ties: sess.ties,
+            p_value: None,
+            verdict: None,
+        }))
+    }
 }

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0c0f14" />
   <title>OpenSchroeder — Room Sound Studio</title>
-  <link rel="stylesheet" href="styles.css?v=5" />
+  <link rel="stylesheet" href="styles.css?v=6" />
 </head>
 <body>
   <div class="ambient-glow ambient-glow--amber" aria-hidden="true"></div>
@@ -92,6 +92,12 @@
               <input type="text" class="text-input" id="gearNotesInput" placeholder="e.g. Luxman L-3 + bookshelf speakers" />
             </label>
 
+            <div class="card-eyebrow" style="margin-top:14px;">How You Play Music</div>
+            <div class="chip-grid" id="playbackSourceBar" role="group" aria-label="Playback source">
+              <button class="chip-btn src-chip is-active" data-src="laptop" type="button">Laptop / PC plays music</button>
+              <button class="chip-btn src-chip" data-src="external_analog" type="button">External source → Analog Amp</button>
+            </div>
+
             <div class="dials-box" id="currentDialsBox">
               <label class="inline-check">
                 <input type="checkbox" id="hasToneControls" />
@@ -122,6 +128,15 @@
               <input type="file" id="importInput" accept=".txt,.json,.conf,.csv" hidden />
             </div>
             <div class="import-summary" id="importSummary">No file uploaded yet.</div>
+
+            <div class="card-eyebrow" style="margin-top:16px;">Microphone Calibration (.cal / .txt)</div>
+            <p class="muted-text">Using a UMIK-1 or Dayton mic? Upload its calibration file to unlock full bass accuracy below 100 Hz.</p>
+            <div class="upload-row">
+              <label class="btn-ghost btn-sm upload-btn" for="micCalInput">🎙 Upload .cal / .txt</label>
+              <input type="file" id="micCalInput" accept=".cal,.txt" hidden />
+              <button class="btn-ghost btn-sm" id="btnClearMicCal" type="button" hidden>Clear</button>
+            </div>
+            <div class="import-summary" id="micCalSummary">Uncalibrated mic — phone sweeps skip bass below 100 Hz.</div>
           </article>
 
           <!-- Optional Room Dimensions -->
@@ -236,11 +251,15 @@
             <span class="metric-sub" id="metricNoiseSub">Noise floor: —</span>
           </div>
           <div class="metric-card">
-            <span class="metric-label">Filter Headroom Cost</span>
-            <strong class="metric-val" id="metricFilterCost">—</strong>
-            <span class="metric-sub" id="metricRangeSub">Range: —</span>
+            <span class="metric-label">Measurement Trust</span>
+            <strong class="metric-val" id="metricTrustStatus">—</strong>
+            <span class="metric-sub" id="metricTrustNote">Run two sweeps to verify.</span>
           </div>
         </div>
+        <div class="uncal-banner" id="uncalBassBanner" hidden>
+          Uncalibrated phone mic — bass below 100 Hz was skipped so room tone stays honest. Upload a mic .cal file in Step 1 for full bass correction.
+        </div>
+        <div class="muted-small" id="metricFilterCost" style="margin:-8px 0 14px;">Filter cost: —</div>
 
         <article class="glass-card" style="margin-bottom:18px;">
           <div class="card-head-row" style="align-items:center;">
@@ -308,24 +327,52 @@
               <div class="card-eyebrow" style="margin:0;">Live Laptop Speaker Filter</div>
               <span class="quality-badge" id="pwStatusPill">Checking...</span>
             </div>
-            <p class="muted-text" style="margin-top:10px;">Instantly routes laptop audio through your measured filter with no restart. Turn it off anytime to restore unmodified speakers.</p>
-            <div class="btn-row" style="margin-top:12px;">
+            <p class="muted-text" id="applySourceNote" style="margin-top:10px;">Instantly routes laptop audio through your measured filter with no restart. Turn it off anytime to restore unmodified speakers.</p>
+            <div class="btn-row" id="pwButtonsRow" style="margin-top:12px;">
               <button class="btn-primary" id="btnPwApply" type="button">🔊 Apply Live to Speakers</button>
               <button class="btn-ghost" id="btnPwBypass" type="button">⏹ Turn Off (Raw Speakers)</button>
+            </div>
+            <div class="analog-guidance-box" id="analogGuidanceBox" hidden>
+              <strong>Analog Amp Mode Active</strong>
+              <p id="analogGuidanceText">Digital filters on this laptop do not affect a turntable, CD player, or streamer plugged straight into your amp. Adjust your amp Bass/Treble dials or move your speakers, then run a physical verification sweep on the right.</p>
             </div>
             <div class="export-feedback" id="pwApplyFeedback"></div>
           </article>
 
           <article class="glass-card">
             <div class="card-eyebrow">Prove It Works</div>
-            <p class="muted-text">With the filter live, run one more sweep to compare your real room before and after.</p>
+            <p class="muted-text" id="verifyPromptText">With the filter live, run one more sweep to compare your real room before and after.</p>
             <button class="btn-primary" id="btnVerifyAfter" type="button" disabled>🎯 Measure Again With Filter ON</button>
             <div class="verify-proof-box" id="verifyProofBox">
               <div><span>Before (Measured)</span><strong id="proofBeforeDb">—</strong></div>
               <div><span>Predicted After</span><strong id="proofPredDb">—</strong></div>
               <div><span>Verified Live After</span><strong id="proofVerifiedDb">—</strong></div>
             </div>
+            <div class="verify-verdict" id="verifyVerdict" hidden></div>
             <div class="muted-small" id="verifyNote" style="margin-top:8px;"></div>
+          </article>
+
+          <article class="glass-card span-2" id="blindAbCard">
+            <div class="card-head-row" style="align-items:center;">
+              <div>
+                <div class="card-eyebrow">Let Your Ears Decide (5 Randomized Trials)</div>
+                <h2 class="card-title" style="margin:0;">Blind A/B Listening Test</h2>
+              </div>
+              <span class="quality-badge" id="abProgressBadge">Not started</span>
+            </div>
+            <p class="muted-text" style="margin-top:8px;">A and B are shuffled each round so you can't tell which one has the filter on. Listen to both, pick what sounds better, and see the honest result after 5 rounds.</p>
+            <div class="btn-row" style="margin-top:12px;">
+              <button class="btn-primary" id="btnAbStart" type="button">Start Blind Test (5 Trials)</button>
+              <button class="btn-ghost" id="btnAbListenA" type="button" disabled>▶ Listen to A</button>
+              <button class="btn-ghost" id="btnAbListenB" type="button" disabled>▶ Listen to B</button>
+            </div>
+            <audio id="abAudioPlayer" controls hidden style="width:100%; margin-top:10px;"></audio>
+            <div class="btn-row" id="abVoteRow" style="margin-top:10px;" hidden>
+              <button class="btn-primary btn-sm" id="btnAbPreferA" type="button">Prefer A</button>
+              <button class="btn-ghost btn-sm" id="btnAbSame" type="button">Same / Can't Tell</button>
+              <button class="btn-primary btn-sm" id="btnAbPreferB" type="button">Prefer B</button>
+            </div>
+            <div class="verify-verdict" id="abVerdictBox" hidden></div>
           </article>
 
           <article class="glass-card span-2">
@@ -449,6 +496,6 @@
     </section>
   </main>
 
-  <script type="module" src="app.js?v=5"></script>
+  <script type="module" src="app.js?v=6"></script>
 </body>
 </html>

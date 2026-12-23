@@ -125,7 +125,20 @@ pub struct SavedRun {
     pub scan: VirtualScanResponse,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MicCalibration {
+    pub filename: String,
+    pub points: Vec<[f64; 2]>,
+    pub f_min_hz: f64,
+    pub f_max_hz: f64,
+    pub summary: String,
+}
+
+fn default_playback_source() -> String {
+    "laptop".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StudioSession {
     #[serde(default)]
     pub room: RoomProfile,
@@ -138,9 +151,29 @@ pub struct StudioSession {
     #[serde(default)]
     pub imported_eq: Option<ImportedEqSummary>,
     #[serde(default)]
+    pub mic_cal: Option<MicCalibration>,
+    #[serde(default = "default_playback_source")]
+    pub playback_source: String,
+    #[serde(default)]
     pub runs: Vec<SavedRun>,
     #[serde(default)]
     pub active_run_id: Option<String>,
+}
+
+impl Default for StudioSession {
+    fn default() -> Self {
+        Self {
+            room: RoomProfile::default(),
+            gear_notes: String::new(),
+            current_dials: CurrentDials::default(),
+            photos: Vec::new(),
+            imported_eq: None,
+            mic_cal: None,
+            playback_source: default_playback_source(),
+            runs: Vec::new(),
+            active_run_id: None,
+        }
+    }
 }
 
 pub fn load_studio_session() -> StudioSession {
@@ -177,6 +210,7 @@ pub fn record_saved_run(
     let rep_db = prev_same.and_then(|p| {
         compute_curve_repeatability_db(&scan.freqs_hz, &scan.mag_db, &p.scan.freqs_hz, &p.scan.mag_db)
     });
+    let prev_uncal = scan.metrics.as_ref().map(|m| m.uncalibrated_low_bass).unwrap_or(false);
     let metrics = compute_measurement_metrics(
         &scan.freqs_hz,
         &scan.mag_db,
@@ -186,6 +220,7 @@ pub fn record_saved_run(
         noise_floor_dbfs,
         snr_db,
         rep_db,
+        prev_uncal,
     );
     scan.metrics = Some(metrics.clone());
     let run_num = session.runs.len() + 1;
@@ -378,6 +413,7 @@ pub struct UpdateSetupRequest {
     pub speaker: Option<[f64; 3]>,
     pub mic: Option<[f64; 3]>,
     pub geometry_measured: Option<bool>,
+    pub playback_source: Option<String>,
 }
 
 pub async fn api_get_setup(State(state): State<Arc<AppState>>) -> Json<StudioSession> {
@@ -432,6 +468,12 @@ pub async fn api_update_setup(
     }
     if let Some(dials) = req.current_dials {
         sess.current_dials = dials;
+    }
+    if let Some(src) = req.playback_source.as_deref() {
+        sess.playback_source = match src {
+            "external_analog" => "external_analog".to_string(),
+            _ => "laptop".to_string(),
+        };
     }
     save_studio_session(&sess);
     Json(sess.clone())
@@ -843,7 +885,7 @@ pub async fn api_import_settings(
             let rt60 = rg.sabine_rt60();
             let schr = rg.schroeder_freq(rt60).unwrap_or(200.0);
             let jargon_clean = find_banned_jargon(&knobs.summary).is_empty();
-            let metrics = compute_measurement_metrics(&grid, &mag_norm, &anchored, &corrected_db, None, None, None, None);
+            let metrics = compute_measurement_metrics(&grid, &mag_norm, &anchored, &corrected_db, None, None, None, None, false);
             let scan = VirtualScanResponse {
                 data_source: "imported_rew".to_string(),
                 is_simulated: false,
@@ -1021,4 +1063,128 @@ pub async fn api_target_tune(
         }
     }
     Ok(Json(serde_json::json!({ "taste": taste, "updated_scan": updated })))
+}
+
+// ---------------------------------------------------------------------------
+// 5. Microphone Calibration (.cal / .txt) Upload & Apply
+// ---------------------------------------------------------------------------
+
+pub fn parse_mic_cal_text(filename: &str, text: &str) -> Option<MicCalibration> {
+    let mut points: Vec<[f64; 2]> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty()
+            || line.starts_with('*')
+            || line.starts_with('#')
+            || line.starts_with('"')
+            || line.starts_with(';')
+        {
+            continue;
+        }
+        let mut parts = line
+            .split(|c: char| c.is_whitespace() || c == ',' || c == '\t')
+            .filter(|s| !s.is_empty());
+        let (Some(fs), Some(dbs)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(f), Ok(db)) = (fs.parse::<f64>(), dbs.parse::<f64>()) {
+            if (10.0..=24_000.0).contains(&f) && db.is_finite() && db.abs() <= 30.0 {
+                points.push([f, db]);
+            }
+        }
+    }
+    if points.len() < 8 {
+        return None;
+    }
+    points.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    points.dedup_by(|a, b| (a[0] - b[0]).abs() < 1e-6);
+    if points.len() < 8 {
+        return None;
+    }
+    let f_min_hz = round2(points[0][0]);
+    let f_max_hz = round2(points[points.len() - 1][0]);
+    let summary = format!(
+        "Loaded {} calibration points ({:.0}–{:.0} Hz) from {}.",
+        points.len(),
+        f_min_hz,
+        f_max_hz,
+        filename
+    );
+    Some(MicCalibration {
+        filename: filename.to_string(),
+        points,
+        f_min_hz,
+        f_max_hz,
+        summary,
+    })
+}
+
+pub fn apply_mic_cal(freqs: &[f64], mag_db: &mut [f64], cal: &MicCalibration) {
+    if cal.points.is_empty() || freqs.len() != mag_db.len() {
+        return;
+    }
+    for (&f, m) in freqs.iter().zip(mag_db.iter_mut()) {
+        let idx = cal.points.partition_point(|p| p[0] < f);
+        let offset = if idx == 0 {
+            cal.points[0][1]
+        } else if idx >= cal.points.len() {
+            cal.points[cal.points.len() - 1][1]
+        } else {
+            let p0 = cal.points[idx - 1];
+            let p1 = cal.points[idx];
+            let l0 = p0[0].max(1.0).ln();
+            let l1 = p1[0].max(1.0).ln();
+            let lf = f.max(1.0).ln();
+            let t = ((lf - l0) / (l1 - l0).max(1e-9)).clamp(0.0, 1.0);
+            p0[1] * (1.0 - t) + p1[1] * t
+        };
+        *m -= offset;
+    }
+    // Re-normalize midband (400–2000 Hz) median to 0 dB.
+    let mut mid: Vec<f64> = freqs
+        .iter()
+        .zip(mag_db.iter())
+        .filter(|(&f, _)| (400.0..=2000.0).contains(&f))
+        .map(|(_, &v)| v)
+        .collect();
+    if !mid.is_empty() {
+        mid.sort_by(|a, b| a.total_cmp(b));
+        let med = mid[mid.len() / 2];
+        for m in mag_db.iter_mut() {
+            *m -= med;
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MicCalUploadRequest {
+    pub filename: String,
+    pub content: String,
+}
+
+pub async fn api_upload_mic_cal(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MicCalUploadRequest>,
+) -> Result<Json<MicCalibration>, (StatusCode, String)> {
+    let safe_name = Path::new(&req.filename)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "mic.cal".to_string());
+    let cal = parse_mic_cal_text(&safe_name, &req.content).ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "Could not read mic calibration file. Expected at least 8 frequency/dB rows (UMIK-1, Dayton, or REW .cal/.txt).".to_string(),
+        )
+    })?;
+    let mut sess = state.session.write().await;
+    sess.mic_cal = Some(cal.clone());
+    save_studio_session(&sess);
+    Ok(Json(cal))
+}
+
+pub async fn api_delete_mic_cal(State(state): State<Arc<AppState>>) -> Json<Value> {
+    let mut sess = state.session.write().await;
+    sess.mic_cal = None;
+    save_studio_session(&sess);
+    Json(serde_json::json!({ "cleared": true }))
 }
