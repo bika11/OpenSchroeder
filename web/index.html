@@ -1,0 +1,463 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0c0f14" />
+  <title>OpenSchroeder — Room Sound Studio</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient-glow ambient-glow--amber" aria-hidden="true"></div>
+  <div class="ambient-glow ambient-glow--teal" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <span class="bar b1"></span>
+        <span class="bar b2"></span>
+        <span class="bar b3"></span>
+        <span class="bar b4"></span>
+      </div>
+      <div>
+        <div class="brand-name">OpenSchroeder</div>
+        <div class="brand-sub" id="serverStatus">Connecting to engine...</div>
+      </div>
+    </div>
+
+    <nav class="mode-pills" role="tablist" aria-label="View mode">
+      <button class="pill is-active" role="tab" aria-selected="true" data-tab="magic" id="tab-magic">
+        Magic Mode
+      </button>
+      <button class="pill" role="tab" aria-selected="false" data-tab="guided" id="tab-guided">
+        Guided Tune
+      </button>
+      <button class="pill" role="tab" aria-selected="false" data-tab="pro" id="tab-pro">
+        Pro Lab
+      </button>
+    </nav>
+
+    <div class="header-badge" id="backendBadge" title="Active audio backend">
+      <span class="status-dot"></span>
+      <span id="backendLabel">Virtual Rig</span>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- ================================================================ -->
+    <!-- 1. MAGIC MODE (Strictly zero technical jargon)                   -->
+    <!-- ================================================================ -->
+    <section id="view-magic" class="view is-active" role="tabpanel" aria-labelledby="tab-magic">
+      <div class="magic-hero">
+        <!-- Radial Sound Score Card -->
+        <article class="glass-card score-card">
+          <div class="card-eyebrow">Room Sound Score</div>
+          <div class="gauge-wrap">
+            <svg class="score-gauge" viewBox="0 0 220 220" aria-label="Room Sound Score gauge">
+              <defs>
+                <linearGradient id="scoreGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="#2dd4bf" />
+                  <stop offset="100%" stop-color="#f5a623" />
+                </linearGradient>
+              </defs>
+              <circle class="gauge-track" cx="110" cy="110" r="92" />
+              <circle class="gauge-fill" id="scoreGaugeCircle" cx="110" cy="110" r="92" />
+            </svg>
+            <div class="gauge-center">
+              <div class="gauge-value" id="magicScoreValue">--</div>
+              <div class="gauge-caption" id="magicScoreState">Ready to listen</div>
+            </div>
+          </div>
+
+          <div class="before-after-toggle" role="group" aria-label="Compare before and after">
+            <button class="seg-btn is-active" id="btnCompareBefore" type="button">Before</button>
+            <button class="seg-btn" id="btnCompareAfter" type="button">After</button>
+          </div>
+
+          <div class="bars-grid">
+            <div class="bar-row">
+              <div class="bar-head"><span>Bass</span><strong id="barBassVal">--</strong></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--amber" id="barBassFill"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-head"><span>Vocals</span><strong id="barVocalsVal">--</strong></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--teal" id="barVocalsFill"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-head"><span>Balance</span><strong id="barBalanceVal">--</strong></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--amber" id="barBalanceFill"></div></div>
+            </div>
+            <div class="bar-row">
+              <div class="bar-head"><span>Clarity</span><strong id="barClarityVal">--</strong></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--teal" id="barClarityFill"></div></div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Face-ID Live Velvet Scan Card -->
+        <article class="glass-card scan-card">
+          <div class="card-eyebrow">Quick Room Listen</div>
+          <div class="ring-stage">
+            <svg class="capture-ring" viewBox="0 0 220 220" aria-label="Room capture progress ring">
+              <circle class="ring-outer" cx="110" cy="110" r="98" />
+              <circle class="ring-track" cx="110" cy="110" r="82" />
+              <circle class="ring-progress" id="captureRingArc" cx="110" cy="110" r="82" />
+            </svg>
+            <div class="ring-core">
+              <div class="ring-pct" id="capturePct">0%</div>
+              <div class="ring-msg" id="captureStatus">Tap below to start</div>
+            </div>
+          </div>
+
+          <button class="btn-primary btn-scan" id="btnVelvetScan" type="button">
+            ✨ 15-Second Velvet Scan
+          </button>
+
+          <label class="toggle-chip" for="toggleDogBark">
+            <input type="checkbox" id="toggleDogBark" checked />
+            <span class="toggle-slider"></span>
+            <span class="toggle-label">🐕 Simulate Barking Dog</span>
+          </label>
+
+          <div class="scan-stats">
+            <div class="mini-stat">
+              <span class="mini-stat-label">Room Mapped</span>
+              <strong id="magicKnowledgePct">--%</strong>
+            </div>
+            <div class="mini-stat">
+              <span class="mini-stat-label">Noises Skipped</span>
+              <strong id="magicBarkSkipped">0</strong>
+            </div>
+          </div>
+        </article>
+      </div>
+
+      <div class="magic-grid">
+        <!-- #1 Free Physical Upgrade -->
+        <article class="glass-card quick-win-card">
+          <div class="card-eyebrow">#1 Free Physical Upgrade</div>
+          <div class="quick-win-layout">
+            <div class="arrow-compass" aria-hidden="true">
+              <div class="compass-ring">
+                <svg id="magicArrowSvg" viewBox="0 0 80 80">
+                  <g id="magicArrowGroup" transform="rotate(35 40 40)">
+                    <line x1="40" y1="62" x2="40" y2="20" stroke="#2dd4bf" stroke-width="5" stroke-linecap="round" />
+                    <polyline points="26,32 40,16 54,32" fill="none" stroke="#2dd4bf" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" />
+                  </g>
+                </svg>
+              </div>
+              <span class="compass-delta" id="magicMoveDelta">15 cm</span>
+            </div>
+            <div>
+              <h2 class="quick-win-title" id="quickWinTitle">Run a scan to spot your best move</h2>
+              <p class="quick-win-text" id="quickWinAction">
+                Most living rooms improve right away just by nudging your speakers or seat a few centimeters.
+              </p>
+              <div class="quick-win-gain" id="quickWinGain">Estimated boost: up to +8 points</div>
+            </div>
+          </div>
+          <div class="analog-tip" id="magicAnalogTip">
+            Manual dials tip will appear here after your scan.
+          </div>
+        </article>
+
+        <!-- Tune to Your Taste -->
+        <article class="glass-card taste-card">
+          <div class="card-eyebrow">Tune to Your Taste</div>
+          <div class="taste-header">
+            <div>
+              <h2 class="taste-title" id="tasteFlavorLabel">Balanced Studio Warmth</h2>
+              <p class="taste-desc" id="tasteFlavorDesc">
+                Pick whichever sample feels more natural. Both play at the exact same volume.
+              </p>
+            </div>
+            <span class="count-pill" id="tasteStepBadge">0 picks</span>
+          </div>
+          <div class="taste-buttons">
+            <button class="btn-choice" id="btnTasteA" type="button">
+              <span class="choice-key">A</span>
+              <span class="choice-meta" id="tasteAMeta">Option A</span>
+            </button>
+            <button class="btn-choice btn-choice--neutral" id="btnTasteTie" type="button">
+              <span class="choice-key">=</span>
+              <span class="choice-meta">Same</span>
+            </button>
+            <button class="btn-choice" id="btnTasteB" type="button">
+              <span class="choice-key">B</span>
+              <span class="choice-meta" id="tasteBMeta">Option B</span>
+            </button>
+          </div>
+        </article>
+
+        <!-- 1-Tap Setup Export -->
+        <article class="glass-card export-mini-card">
+          <div class="card-eyebrow">Send to Your Player</div>
+          <p class="export-mini-text">
+            Pick your app or device to download a ready-to-use sound profile.
+          </p>
+          <div class="export-mini-row">
+            <select class="select-input" id="magicExportSelect" aria-label="Choose playback app">
+              <option value="pipewire">PipeWire (Linux)</option>
+              <option value="easyeffects">EasyEffects (Linux)</option>
+              <option value="camilladsp">CamillaDSP</option>
+              <option value="equalizer_apo">Equalizer APO (Windows)</option>
+              <option value="wavelet">Wavelet (Android)</option>
+              <option value="poweramp">Poweramp (Android)</option>
+              <option value="minidsp">miniDSP Hardware</option>
+              <option value="wiim">WiiM Streamer</option>
+            </select>
+            <button class="btn-primary" id="btnMagicDownload" type="button">
+              Download Profile
+            </button>
+          </div>
+          <div class="export-feedback" id="magicExportFeedback"></div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- 2. GUIDED TUNE                                                   -->
+    <!-- ================================================================ -->
+    <section id="view-guided" class="view" role="tabpanel" aria-labelledby="tab-guided">
+      <div class="guided-grid">
+        <!-- Bass Modal Scrubber -->
+        <article class="glass-card span-2">
+          <div class="card-head-row">
+            <div>
+              <div class="card-eyebrow">Bass Modal Scrubber (20–250 Hz)</div>
+              <h2 class="card-title">Live 24×24 Ear-Height Pressure Map</h2>
+            </div>
+            <div class="freq-readout"><span id="modalFreqReadout">68</span> Hz</div>
+          </div>
+
+          <div class="canvas-frame canvas-frame--heatmap">
+            <canvas id="modalHeatmapCanvas" width="600" height="440"></canvas>
+            <div class="heatmap-legend">
+              <span>Null</span>
+              <div class="legend-bar"></div>
+              <span>Peak</span>
+            </div>
+          </div>
+
+          <div class="scrubber-row">
+            <label for="modalFreqSlider">Frequency</label>
+            <input type="range" id="modalFreqSlider" min="20" max="250" step="1" value="68" />
+          </div>
+
+          <div class="dim-controls">
+            <label>Width (m)<input type="number" id="roomLx" value="4.8" min="2.5" max="12" step="0.1" /></label>
+            <label>Length (m)<input type="number" id="roomLy" value="6.0" min="2.5" max="15" step="0.1" /></label>
+            <label>Height (m)<input type="number" id="roomLz" value="2.7" min="2.1" max="5" step="0.1" /></label>
+            <div class="modes-pill-list" id="nearestModesList"></div>
+          </div>
+        </article>
+
+        <!-- 4-Move Placement Coach -->
+        <article class="glass-card">
+          <div class="card-eyebrow">4-Move Placement Coach</div>
+          <h2 class="card-title">Residual GP Bayesian Optimizer</h2>
+          <p class="muted-text">
+            Each click evaluates the dual-band room prior plus your move history to propose the highest-value speaker nudge.
+          </p>
+
+          <div class="placement-readout">
+            <div class="placement-step-num" id="placementStepNum">Step 0 / 4</div>
+            <div class="placement-dir" id="placementDirection">Ready to propose move #1</div>
+            <div class="placement-coord" id="placementCoord">Current: (1.14 m, 1.15 m)</div>
+            <div class="placement-detail" id="placementDetail">Expected improvement: —</div>
+          </div>
+
+          <div class="btn-row">
+            <button class="btn-primary" id="btnPlacementStep" type="button">Propose Next Move</button>
+            <button class="btn-ghost" id="btnPlacementReset" type="button">Reset</button>
+          </div>
+
+          <ul class="history-list" id="placementHistory"></ul>
+        </article>
+
+        <!-- Pareto Preference Scrubber -->
+        <article class="glass-card">
+          <div class="card-head-row">
+            <div>
+              <div class="card-eyebrow">Pareto Preference Scrubber</div>
+              <h2 class="card-title">Clarabel SOCP Frontier</h2>
+            </div>
+            <button class="btn-ghost btn-sm" id="btnParetoCompute" type="button">Recompute</button>
+          </div>
+
+          <div class="pareto-label-row">
+            <span class="badge-knee" id="paretoKneeBadge">Recommended Balance</span>
+            <span class="muted-small" id="paretoBoostReadout">Boost cap: — dB</span>
+          </div>
+
+          <div class="scrubber-row">
+            <input type="range" id="paretoSlider" min="0" max="8" step="1" value="4" />
+          </div>
+          <div class="pareto-ends">
+            <span>Dynamics / Headroom</span>
+            <span>Flatness / Wide Sofa</span>
+          </div>
+
+          <div class="pareto-metrics">
+            <div class="metric-box"><span>Minimax Error</span><strong id="paretoErr">—</strong></div>
+            <div class="metric-box"><span>Headroom Loss</span><strong id="paretoHeadroom">—</strong></div>
+            <div class="metric-box"><span>Pre-Ringing</span><strong id="paretoPreRing">—</strong></div>
+            <div class="metric-box"><span>Punch Delta</span><strong id="paretoPunch">—</strong></div>
+          </div>
+
+          <div class="pareto-dots" id="paretoDots" aria-label="Pareto frontier points"></div>
+        </article>
+
+        <!-- DIY Room Treatment Generator -->
+        <article class="glass-card span-2">
+          <div class="card-head-row">
+            <div>
+              <div class="card-eyebrow">DIY Room Treatment &amp; CAD Generator</div>
+              <h2 class="card-title">Miki, Helmholtz, MLV, QRD &amp; Coiled Metamaterial</h2>
+            </div>
+            <div class="btn-row">
+              <button class="btn-ghost btn-sm" id="btnDownloadStl" type="button">Download .stl</button>
+              <button class="btn-ghost btn-sm" id="btnDownloadScad" type="button">Download .scad</button>
+              <button class="btn-ghost btn-sm" id="btnDownloadCoiled" type="button">Coiled .scad</button>
+            </div>
+          </div>
+
+          <div class="treatment-controls">
+            <label>Problem Freq (Hz)<input type="number" id="treatFreq" value="68" min="30" max="1000" step="1" /></label>
+            <label>Panel Thickness (cm)<input type="number" id="treatThickness" value="10" min="3" max="35" step="0.5" /></label>
+            <label>QRD Prime
+              <select class="select-input" id="treatPrime">
+                <option value="5">5</option>
+                <option value="7" selected>7</option>
+                <option value="11">11</option>
+                <option value="13">13</option>
+              </select>
+            </label>
+            <button class="btn-primary" id="btnComputeTreatment" type="button">Generate Plan</button>
+          </div>
+
+          <div class="treatment-grid">
+            <div class="treat-card">
+              <h3>Miki Porous Absorber</h3>
+              <canvas id="mikiCanvas" width="320" height="120"></canvas>
+              <div class="treat-stat" id="mikiStat">α @ target: —</div>
+            </div>
+            <div class="treat-card">
+              <h3>Helmholtz Slat Trap</h3>
+              <div class="treat-kv" id="helmholtzKv">—</div>
+            </div>
+            <div class="treat-card">
+              <h3>MLV Membrane Trap</h3>
+              <div class="treat-kv" id="mlvKv">—</div>
+            </div>
+            <div class="treat-card">
+              <h3>QRD &amp; Coiled Tile</h3>
+              <div class="treat-kv" id="qrdKv">—</div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- ================================================================ -->
+    <!-- 3. PRO LAB                                                       -->
+    <!-- ================================================================ -->
+    <section id="view-pro" class="view" role="tabpanel" aria-labelledby="tab-pro">
+      <div class="pro-grid">
+        <!-- Main FR Canvas -->
+        <article class="glass-card span-2">
+          <div class="card-head-row">
+            <div>
+              <div class="card-eyebrow">Acoustic Transfer Function (20 Hz – 18 kHz)</div>
+              <h2 class="card-title">Raw vs. Target vs. Corrected &amp; NMP Null Mask</h2>
+            </div>
+            <div class="fr-controls">
+              <label class="inline-check"><input type="checkbox" id="proInjectRattle" checked /> BSR Rattle</label>
+              <label class="inline-check">Drift <input type="number" id="proDriftPpm" value="47" min="-200" max="200" step="1" class="num-mini" /> ppm</label>
+              <button class="btn-primary btn-sm" id="btnProRescan" type="button">Run Virtual Scan</button>
+            </div>
+          </div>
+
+          <div class="canvas-frame canvas-frame--fr">
+            <canvas id="frPlotCanvas" width="980" height="360"></canvas>
+          </div>
+
+          <div class="fr-legend">
+            <span><i class="swatch sw-raw"></i> Raw</span>
+            <span><i class="swatch sw-target"></i> Target</span>
+            <span><i class="swatch sw-corr"></i> Corrected</span>
+            <span><i class="swatch sw-nmp"></i> NMP Null-Protected</span>
+          </div>
+        </article>
+
+        <!-- Diagnostics Telemetry -->
+        <article class="glass-card">
+          <div class="card-eyebrow">Hardware &amp; Room Diagnostics</div>
+          <h2 class="card-title">Measurement Telemetry</h2>
+          <div class="diag-grid">
+            <div class="diag-item"><span>Async Drift Recovered</span><strong id="proDriftOut">—</strong></div>
+            <div class="diag-item"><span>Room Knowledge</span><strong id="proKnowledgeOut">—</strong></div>
+            <div class="diag-item"><span>Bark Frames Quarantined</span><strong id="proBarkOut">—</strong></div>
+            <div class="diag-item"><span>Preamp / Headroom</span><strong id="proPreampOut">—</strong></div>
+            <div class="diag-item"><span>Schroeder Freq</span><strong id="proSchroederOut">—</strong></div>
+            <div class="diag-item"><span>GRADE C50 / C80</span><strong id="proGradeClarityOut">—</strong></div>
+          </div>
+
+          <div class="rattle-box" id="proRattleBox">
+            <div class="rattle-title" id="proRattleTitle">BSR Rattle Detector</div>
+            <div class="rattle-body" id="proRattleBody">Run a virtual scan to inspect driver buzz vs. room rattle lag.</div>
+          </div>
+        </article>
+
+        <!-- SBIR & Early Reflections -->
+        <article class="glass-card">
+          <div class="card-eyebrow">Boundary &amp; Early-Reflection Diagnostics</div>
+          <h2 class="card-title">SBIR Notches &amp; GRADE Flags</h2>
+          <div class="mini-table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Wall</th><th>Δd (m)</th><th>Delay (ms)</th><th>Null (Hz)</th></tr></thead>
+              <tbody id="sbirTableBody"></tbody>
+            </table>
+          </div>
+          <h3 class="sub-head">ISM First Reflections</h3>
+          <div class="mini-table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Wall</th><th>Order</th><th>Delay (ms)</th><th>Rel dB</th></tr></thead>
+              <tbody id="reflectionsTableBody"></tbody>
+            </table>
+          </div>
+        </article>
+
+        <!-- Universal Export Viewer -->
+        <article class="glass-card span-2">
+          <div class="card-head-row">
+            <div>
+              <div class="card-eyebrow">Universal Export Engine (8 Targets)</div>
+              <h2 class="card-title">Live Config Viewer &amp; Download</h2>
+            </div>
+            <div class="btn-row">
+              <button class="btn-primary btn-sm" id="btnExportDownload" type="button">Download File</button>
+              <button class="btn-ghost btn-sm" id="btnExportCopy" type="button">Copy</button>
+            </div>
+          </div>
+
+          <div class="export-tabs" id="exportFormatTabs">
+            <button class="chip-btn is-active" data-fmt="pipewire">PipeWire</button>
+            <button class="chip-btn" data-fmt="camilladsp">CamillaDSP</button>
+            <button class="chip-btn" data-fmt="equalizer_apo">EqAPO</button>
+            <button class="chip-btn" data-fmt="easyeffects">EasyEffects</button>
+            <button class="chip-btn" data-fmt="wavelet">Wavelet</button>
+            <button class="chip-btn" data-fmt="poweramp">Poweramp</button>
+            <button class="chip-btn" data-fmt="minidsp">miniDSP</button>
+            <button class="chip-btn" data-fmt="wiim">WiiM</button>
+          </div>
+
+          <pre class="code-viewer" id="exportCodeViewer">// Select a format or run a scan to inspect generated DSP config...</pre>
+        </article>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

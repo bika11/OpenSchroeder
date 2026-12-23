@@ -50,3 +50,23 @@ Ephemeral inbox capturing **mistakes, friction, measurement surprises, and repea
 - **root_cause:** Continuous-time Farina formula integrates over `dt = 1/fs`; discrete convolution sums samples without multiplying by `dt`, so the discrete inverse requires `4*f2 / (A0^2 * L * fs^2)`.
 - **proposed_fix:** Record exact discrete factor in `docs/specs/0001-measurement-and-lucky-capture.md` and guard both Python and Rust with the `0.00 ± 0.05 dB` loopback identity test.
 - **status:** open
+
+### L-20261223-03 — Isolated PipeWire CI configs need `context.objects` + `libpipewire-module-access`
+- **date:** 2026-12-23
+- **category:** testing
+- **severity:** medium
+- **occurrences:** 2
+- **external_signal:** First `mod.loopback` failed with `Host is down`; second run created nodes cleanly but `pw-cli`/`pw-dump` timed out until `libpipewire-module-access` was added.
+- **root_cause:** `libpipewire-module-loopback` dials `pipewire-0` before daemon init completes; omitting `libpipewire-module-access` prevents native clients from receiving graph visibility permissions.
+- **proposed_fix:** Define virtual sinks/sources via `context.objects` + `support.null-audio-sink`, load `libpipewire-module-access`, and pass `-r "$SOCK"` to `pw-cli`/`pw-metadata`. Verified passing in `scripts/pw_virtual_rig.sh`.
+- **status:** promoted:tests/pw-ci/pipewire-ci.conf
+
+### L-20261223-04 — `DualBandRoomModel` must cap eigenmode expansion cutoff near `f_S`
+- **date:** 2026-12-23
+- **category:** rt-safety
+- **severity:** critical
+- **occurrences:** 1
+- **external_signal:** `openschroeder-cli` reported hang/OOM risk when calling `DualBandRoomModel::predict_mag_db` with a wideband `20..16000 Hz` grid.
+- **root_cause:** `modal_response` set `cutoff = f_max.max(f_grid_max)`, expanding ~46M eigenmodes instead of capping at the modal band ceiling (`~1.5 * f_S` / `450 Hz`).
+- **proposed_fix:** Fix `DualBandRoomModel::predict_mag_db` and clamp `modal_response` cutoff inside `crates/dsp-core/src/placement/room_sim.rs`, guarded by a wideband unit test.
+- **status:** open

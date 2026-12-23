@@ -1,0 +1,15 @@
+[package]
+name = "openschroeder-bundle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Open Room Acoustics Bundle (.orab) ZIP serializer, SHA-256 verifier, and WAV mirrors"
+
+[dependencies]
+openschroeder-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zip.workspace = true
+sha2.workspace = true
+hound.workspace = true
+thiserror.workspace = true

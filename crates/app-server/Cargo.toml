@@ -1,0 +1,23 @@
+[package]
+name = "openschroeder-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Embedded axum HTTP/WebSocket server powering the OpenSchroeder 3-Minute Magic -> Pro Lab PWA"
+
+[[bin]]
+name = "openschroeder-server"
+path = "src/main.rs"
+
+[dependencies]
+openschroeder-core.workspace = true
+openschroeder-bundle.workspace = true
+openschroeder-virtual-rig.workspace = true
+openschroeder-io.workspace = true
+axum.workspace = true
+tokio.workspace = true
+tower-http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+rustfft.workspace = true

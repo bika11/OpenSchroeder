@@ -16,7 +16,8 @@ $$L = \frac{1}{f_1}\mathrm{round}\!\left(\frac{f_1 \tilde{T}}{\ln(f_2/f_1)}\righ
 $$x[n] = A_0 w_{\text{fade}}[n] \sin\!\Big(2\pi f_1 L(e^{t/L} - 1)\Big), \qquad t = n / f_s$$
 - Half-Hann fades: $t_{\text{in}} \approx \max(10\text{ ms}, 2/f_1)$, $t_{\text{out}} \approx 5\text{ ms}$.
 - Forward sweep has $|X(f)| \propto f^{-1/2}$ (`-3.01 dB/oct`). Exact inverse filter requires $|\tilde{X}(f)| \propto f^{+1/2}$ (`+3.01 dB/oct`), achieved in time domain by multiplying the time-reversed sweep by a **`-6.02 dB/oct`** decaying envelope $e^{-n/(L f_s)}$:
-  $$z[n] = \frac{4 f_2}{A_0^2 L f_s}\,e^{-n/(L f_s)}\,x_{\text{unwin}}[N_x - 1 - n]$$
+  $$z[n] = \frac{4 f_2}{A_0^2 L f_s^2}\,e^{-n/(L f_s)}\,x_{\text{unwin}}[N_x - 1 - n]$$
+  *(Note: discrete convolution sums without `dt = 1/fs`, requiring `fs^2` in the denominator for `0.00 dB` loopback unity gain.)*
 - Also support analytical frequency-domain inverse $\tilde{X}(f)$ (Novak 2015) and Kirkeby regularized inverse $X^*(f)/(|X(f)|^2 + \beta(f))$.
 - **Harmonic Separation & Zero-Padding:** $k$-th harmonic IR arrives at $-L\ln(k)$ before $h_1$. Prevent 2nd-harmonic overlap with $T > \frac{T_{\text{tail},2}}{\ln 2}\ln(f_2/f_1)$ (default sweep **`5.5 s`**, high-SNR **`10.9 s`**). Post-tail silence $\ge \max(1.5\text{ s}, 1.5\cdot RT_{60} + t_{\text{io}})$. Zero-pad both $y$ and $z$ to `nextpow2(Ny + Nx - 1)` (or `nextpow2(Ny + ceil(L*fs*ln(Kmax)))`, $K_{\max}\ge 5$, for analytical $\tilde{X}$).
 

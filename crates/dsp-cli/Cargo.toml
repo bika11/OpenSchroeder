@@ -1,0 +1,21 @@
+[package]
+name = "openschroeder-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "OpenSchroeder CLI and Tier-1 virtual room benchmark runner"
+
+[[bin]]
+name = "openschroeder"
+path = "src/main.rs"
+
+[dependencies]
+openschroeder-core.workspace = true
+openschroeder-bundle.workspace = true
+openschroeder-virtual-rig.workspace = true
+openschroeder-io.workspace = true
+clap.workspace = true
+rustfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

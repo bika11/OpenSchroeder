@@ -1,0 +1,19 @@
+[package]
+name = "openschroeder-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Pure-Rust acoustic measurement, room simulation, placement optimization, and perceptual DRC solver"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rustfft.workspace = true
+realfft.workspace = true
+rubato.workspace = true
+nalgebra.workspace = true
+clarabel.workspace = true
+rand.workspace = true
+ebur128.workspace = true
+ringbuf.workspace = true

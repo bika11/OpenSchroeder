@@ -1,0 +1,774 @@
+const state = {
+  scan: null,
+  compareMode: "before",
+  pareto: null,
+  placementHistory: [],
+  preferenceChoices: [],
+  currentPair: null,
+  treatmentPlan: null,
+  activeExportFormat: "pipewire",
+  activeExportArtifact: null,
+  ws: null,
+};
+
+const GAUGE_CIRC = 2 * Math.PI * 92;
+const RING_CIRC = 2 * Math.PI * 82;
+
+const $ = (id) => document.getElementById(id);
+
+async function postJson(url, body = {}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`${res.status}: ${text}`);
+  }
+  return res.json();
+}
+
+function downloadText(filename, content, mime = "text/plain;charset=utf-8") {
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 500);
+}
+
+// ---------------------------------------------------------------------------
+// Tab Navigation
+// ---------------------------------------------------------------------------
+function initTabs() {
+  document.querySelectorAll(".pill[data-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.tab;
+      document.querySelectorAll(".pill[data-tab]").forEach((p) => {
+        const active = p.dataset.tab === target;
+        p.classList.toggle("is-active", active);
+        p.setAttribute("aria-selected", active ? "true" : "false");
+      });
+      document.querySelectorAll(".view").forEach((v) => {
+        v.classList.toggle("is-active", v.id === `view-${target}`);
+      });
+      if (target === "guided") {
+        refreshModalHeatmap();
+        if (!state.pareto) fetchPareto();
+        if (!state.treatmentPlan) fetchTreatmentPlan();
+      } else if (target === "pro") {
+        if (state.scan) drawFrPlot(state.scan);
+        loadExportPreview(state.activeExportFormat);
+      }
+    });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Health check
+// ---------------------------------------------------------------------------
+async function checkHealth() {
+  try {
+    const res = await fetch("/api/health");
+    const data = await res.json();
+    $("serverStatus").textContent = `Ready · v${data.version} · ${data.audio_devices_count} audio devices`;
+    $("backendLabel").textContent = data.backend === "live" ? "Live Audio" : "Virtual Rig";
+  } catch (err) {
+    $("serverStatus").textContent = "Server offline";
+    console.error(err);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Magic Mode rendering
+// ---------------------------------------------------------------------------
+function renderSoundScore() {
+  if (!state.scan) return;
+  const card = state.compareMode === "after"
+    ? state.scan.magic.sound_score_after
+    : state.scan.magic.sound_score;
+
+  const score = Math.round(card.score);
+  $("magicScoreValue").textContent = score;
+  $("magicScoreState").textContent =
+    state.compareMode === "after" ? "After tuning" : "Current room";
+
+  const offset = GAUGE_CIRC * (1 - Math.max(0, Math.min(100, card.score)) / 100);
+  $("scoreGaugeCircle").style.strokeDashoffset = offset.toFixed(2);
+
+  const setBar = (fillId, valId, value) => {
+    const rounded = Math.round(value);
+    $(valId).textContent = `${rounded}`;
+    $(fillId).style.width = `${Math.max(4, Math.min(100, rounded))}%`;
+  };
+  setBar("barBassFill", "barBassVal", card.bars.bass);
+  setBar("barVocalsFill", "barVocalsVal", card.bars.vocals);
+  setBar("barBalanceFill", "barBalanceVal", card.bars.balance);
+  setBar("barClarityFill", "barClarityVal", card.bars.clarity);
+
+  $("quickWinTitle").textContent = card.quick_win.title;
+  $("quickWinAction").textContent = card.quick_win.action;
+  $("quickWinGain").textContent = `Estimated boost: +${Math.round(card.quick_win.estimated_gain_points)} points`;
+  $("magicAnalogTip").textContent = state.scan.magic.analog_knobs.summary;
+  $("magicKnowledgePct").textContent = `${Math.round(state.scan.room_knowledge_pct)}%`;
+  $("magicBarkSkipped").textContent = `${state.scan.bark_quarantined_frames}`;
+}
+
+function updateMagicArrow(dxCm, dyCm) {
+  const angleDeg = (Math.atan2(dxCm, dyCm) * 180) / Math.PI;
+  const distCm = Math.round(Math.hypot(dxCm, dyCm));
+  $("magicArrowGroup").setAttribute("transform", `rotate(${angleDeg.toFixed(1)} 40 40)`);
+  $("magicMoveDelta").textContent = `${distCm} cm`;
+}
+
+// ---------------------------------------------------------------------------
+// Real-time WebSocket Velvet Scan + Real DSP Scan
+// ---------------------------------------------------------------------------
+function runLiveVelvetScan() {
+  const injectBark = $("toggleDogBark").checked;
+  const injectRattle = $("proInjectRattle") ? $("proInjectRattle").checked : true;
+  const driftPpm = $("proDriftPpm") ? parseFloat($("proDriftPpm").value || "47") : 47;
+
+  const btn = $("btnVelvetScan");
+  btn.disabled = true;
+  btn.textContent = "Listening to your room...";
+
+  const arc = $("captureRingArc");
+  const svg = arc.closest("svg");
+  svg.classList.add("is-scanning");
+  arc.classList.remove("is-skip");
+  arc.style.strokeDashoffset = RING_CIRC.toFixed(2);
+  $("capturePct").textContent = "0%";
+  $("captureStatus").textContent = "Starting soft room check...";
+
+  if (state.ws) {
+    try { state.ws.close(); } catch (_) {}
+  }
+
+  const proto = location.protocol === "https:" ? "wss:" : "ws:";
+  const wsUrl = `${proto}//${location.host}/ws/live?inject_bark=${injectBark}&ticks=16`;
+  const ws = new WebSocket(wsUrl);
+  state.ws = ws;
+
+  // Kick off the real Rust DSP scan in parallel so data lands cleanly as the ring finishes.
+  const scanPromise = postJson("/api/virtual/scan", {
+    inject_bark: injectBark,
+    drift_ppm: driftPpm,
+    inject_rattle: injectRattle,
+  });
+
+  ws.onmessage = async (event) => {
+    const tick = JSON.parse(event.data);
+    const offset = RING_CIRC * (1 - tick.progress_pct / 100);
+    arc.style.strokeDashoffset = offset.toFixed(2);
+    arc.classList.toggle("is-skip", tick.quarantined);
+    $("capturePct").textContent = `${Math.round(tick.progress_pct)}%`;
+    $("captureStatus").textContent = tick.status_text;
+    $("magicBarkSkipped").textContent = `${tick.bark_count}`;
+    $("magicKnowledgePct").textContent = `${Math.round(tick.room_knowledge_pct)}%`;
+
+    if (tick.done) {
+      svg.classList.remove("is-scanning");
+      arc.classList.remove("is-skip");
+      try {
+        const data = await scanPromise;
+        applyScanData(data);
+      } catch (err) {
+        $("captureStatus").textContent = "Scan failed — try again";
+        console.error(err);
+      }
+      btn.disabled = false;
+      btn.textContent = "✨ 15-Second Velvet Scan";
+    }
+  };
+
+  ws.onerror = async () => {
+    svg.classList.remove("is-scanning");
+    try {
+      const data = await scanPromise;
+      applyScanData(data);
+      $("capturePct").textContent = "100%";
+      $("captureStatus").textContent = "Room captured cleanly!";
+    } catch (err) {
+      console.error(err);
+    }
+    btn.disabled = false;
+    btn.textContent = "✨ 15-Second Velvet Scan";
+  };
+}
+
+function applyScanData(data) {
+  state.scan = data;
+  renderSoundScore();
+  renderProLab(data);
+  if (document.getElementById("view-pro").classList.contains("is-active")) {
+    loadExportPreview(state.activeExportFormat);
+  }
+}
+
+async function runQuickScanSilently() {
+  try {
+    const injectBark = $("toggleDogBark").checked;
+    const injectRattle = $("proInjectRattle").checked;
+    const driftPpm = parseFloat($("proDriftPpm").value || "47");
+    const data = await postJson("/api/virtual/scan", {
+      inject_bark: injectBark,
+      drift_ppm: driftPpm,
+      inject_rattle: injectRattle,
+    });
+    applyScanData(data);
+    $("capturePct").textContent = "100%";
+    $("captureRingArc").style.strokeDashoffset = "0";
+    $("captureStatus").textContent = "Room ready to tune";
+  } catch (err) {
+    console.error("Initial scan failed", err);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Preference BO Taste Wizard
+// ---------------------------------------------------------------------------
+function describeTasteShort(params) {
+  const bass = params.bass_db >= 4 ? "Deeper bass" : params.bass_db <= 1.5 ? "Lighter bass" : "Balanced bass";
+  const top = params.tilt_db_oct <= -1.0 ? "soft highs" : params.tilt_db_oct >= -0.45 ? "bright highs" : "smooth highs";
+  return `${bass} · ${top}`;
+}
+
+async function fetchNextPreference(outcome = null) {
+  if (outcome && state.currentPair) {
+    state.preferenceChoices.push({
+      a: state.currentPair.a,
+      b: state.currentPair.b,
+      outcome,
+    });
+  }
+  try {
+    const resp = await postJson("/api/preference/next", {
+      choices: state.preferenceChoices,
+    });
+    state.currentPair = resp.pair;
+    $("tasteFlavorLabel").textContent = resp.flavor_label;
+    $("tasteFlavorDesc").textContent = resp.flavor_description;
+    $("tasteStepBadge").textContent = `${resp.n_choices} ${resp.n_choices === 1 ? "pick" : "picks"}`;
+    $("tasteAMeta").textContent = describeTasteShort(resp.pair.a);
+    $("tasteBMeta").textContent = describeTasteShort(resp.pair.b);
+  } catch (err) {
+    console.error("Preference next failed", err);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Guided Tune: 24x24 Bass Modal Heatmap
+// ---------------------------------------------------------------------------
+function dbToHeatmapColor(t) {
+  // Smooth acoustic inferno-teal ramp in [0, 1]
+  const stops = [
+    [0.0, [20, 32, 82]],
+    [0.33, [15, 118, 110]],
+    [0.65, [245, 166, 35]],
+    [1.0, [239, 68, 68]],
+  ];
+  const x = Math.max(0, Math.min(1, t));
+  let i = 0;
+  while (i < stops.length - 2 && x > stops[i + 1][0]) i++;
+  const [t0, c0] = stops[i];
+  const [t1, c1] = stops[i + 1];
+  const u = (x - t0) / (t1 - t0);
+  const r = Math.round(c0[0] + (c1[0] - c0[0]) * u);
+  const g = Math.round(c0[1] + (c1[1] - c0[1]) * u);
+  const b = Math.round(c0[2] + (c1[2] - c0[2]) * u);
+  return `rgb(${r},${g},${b})`;
+}
+
+let heatmapTimer = null;
+function scheduleHeatmapRefresh() {
+  clearTimeout(heatmapTimer);
+  heatmapTimer = setTimeout(refreshModalHeatmap, 45);
+}
+
+async function refreshModalHeatmap() {
+  const freqHz = parseFloat($("modalFreqSlider").value);
+  const lx = parseFloat($("roomLx").value || "4.8");
+  const ly = parseFloat($("roomLy").value || "6.0");
+  const lz = parseFloat($("roomLz").value || "2.7");
+  $("modalFreqReadout").textContent = Math.round(freqHz);
+
+  try {
+    const data = await postJson("/api/modal-heatmap", {
+      freq_hz: freqHz,
+      lx,
+      ly,
+      lz,
+      spk_x: state.scan ? state.scan.room.speaker[0] : 1.14,
+      spk_y: state.scan ? state.scan.room.speaker[1] : 1.15,
+    });
+    drawModalHeatmap(data);
+  } catch (err) {
+    console.error("Heatmap error", err);
+  }
+}
+
+function drawModalHeatmap(data) {
+  const canvas = $("modalHeatmapCanvas");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width;
+  const H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const ny = data.ny;
+  const nx = data.nx;
+  const cellW = W / nx;
+  const cellH = H / ny;
+  const span = Math.max(1e-6, data.max_db - data.min_db);
+
+  for (let iy = 0; iy < ny; iy++) {
+    for (let ix = 0; ix < nx; ix++) {
+      const val = data.grid[iy][ix];
+      const norm = (val - data.min_db) / span;
+      ctx.fillStyle = dbToHeatmapColor(norm);
+      ctx.fillRect(ix * cellW, iy * cellH, cellW + 0.8, cellH + 0.8);
+    }
+  }
+
+  // Subtle room border + grid
+  ctx.strokeStyle = "rgba(255,255,255,0.14)";
+  ctx.lineWidth = 1;
+  for (let i = 1; i < 4; i++) {
+    ctx.beginPath();
+    ctx.moveTo((W * i) / 4, 0);
+    ctx.lineTo((W * i) / 4, H);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(0, (H * i) / 4);
+    ctx.lineTo(W, (H * i) / 4);
+    ctx.stroke();
+  }
+
+  // Speaker icon
+  const sx = (data.spk_x / data.lx) * W;
+  const sy = (data.spk_y / data.ly) * H;
+  ctx.fillStyle = "#0b0e13";
+  ctx.strokeStyle = "#f5a623";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(sx, sy, 13, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = "#f5a623";
+  ctx.font = "bold 12px sans-serif";
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText("S", sx, sy);
+
+  // Listening seat icon
+  const micX = state.scan ? state.scan.room.mic[0] : data.lx * 0.67;
+  const micY = state.scan ? state.scan.room.mic[1] : data.ly * 0.34;
+  const mx = (micX / data.lx) * W;
+  const my = (micY / data.ly) * H;
+  ctx.fillStyle = "#0b0e13";
+  ctx.strokeStyle = "#2dd4bf";
+  ctx.lineWidth = 3;
+  ctx.beginPath();
+  ctx.arc(mx, my, 15, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = "#2dd4bf";
+  ctx.fillText("👂", mx, my + 1);
+
+  // Corner labels
+  ctx.fillStyle = "rgba(255,255,255,0.85)";
+  ctx.font = "11px monospace";
+  ctx.textAlign = "left";
+  ctx.fillText(`${data.lx.toFixed(1)}m × ${data.ly.toFixed(1)}m · f_S = ${data.schroeder_hz.toFixed(0)} Hz`, 12, 18);
+
+  // Nearest modes pills
+  const list = $("nearestModesList");
+  list.innerHTML = data.nearest_modes
+    .map(
+      (m) => `<span class="mode-chip">(${m.nx},${m.ny},${m.nz}) ${m.freq_hz.toFixed(1)} Hz</span>`
+    )
+    .join("");
+}
+
+// ---------------------------------------------------------------------------
+// Guided Tune: 4-Move Placement Coach
+// ---------------------------------------------------------------------------
+async function proposePlacementMove() {
+  const btn = $("btnPlacementStep");
+  btn.disabled = true;
+  try {
+    const resp = await postJson("/api/placement/step", {
+      history: state.placementHistory,
+      lx: parseFloat($("roomLx").value || "4.8"),
+      ly: parseFloat($("roomLy").value || "6.0"),
+      lz: parseFloat($("roomLz").value || "2.7"),
+      preset: "hybrid",
+    });
+
+    state.placementHistory.push({ x: resp.next_x, y: resp.next_y, cost: resp.predicted_cost });
+    $("placementStepNum").textContent = `Step ${Math.min(resp.step_number, 4)} / 4`;
+    $("placementDirection").textContent = resp.direction_label;
+    $("placementCoord").textContent = `Target: (${resp.next_x.toFixed(2)} m, ${resp.next_y.toFixed(2)} m)`;
+    $("placementDetail").textContent = `${resp.move_instruction} EI: ${resp.expected_improvement.toFixed(2)}`;
+    updateMagicArrow(resp.delta_x_cm, resp.delta_y_cm);
+
+    const ul = $("placementHistory");
+    const li = document.createElement("li");
+    li.textContent = `#${resp.step_number}: (${resp.next_x.toFixed(2)}m, ${resp.next_y.toFixed(2)}m) · Δ(${resp.delta_x_cm >= 0 ? "+" : ""}${resp.delta_x_cm.toFixed(0)}, ${resp.delta_y_cm >= 0 ? "+" : ""}${resp.delta_y_cm.toFixed(0)}) cm · J=${resp.predicted_cost.toFixed(2)}`;
+    ul.prepend(li);
+  } catch (err) {
+    console.error("Placement step error", err);
+  }
+  btn.disabled = false;
+}
+
+function resetPlacement() {
+  state.placementHistory = [];
+  $("placementStepNum").textContent = "Step 0 / 4";
+  $("placementDirection").textContent = "Ready to propose move #1";
+  $("placementCoord").textContent = "Current: (1.14 m, 1.15 m)";
+  $("placementDetail").textContent = "Expected improvement: —";
+  $("placementHistory").innerHTML = "";
+}
+
+// ---------------------------------------------------------------------------
+// Guided Tune: Pareto Preference Scrubber
+// ---------------------------------------------------------------------------
+async function fetchPareto() {
+  const btn = $("btnParetoCompute");
+  btn.disabled = true;
+  btn.textContent = "Solving...";
+  try {
+    const body = state.scan
+      ? {
+          freqs_hz: state.scan.freqs_hz,
+          mag_db: state.scan.mag_db,
+          target_db: state.scan.target_db,
+        }
+      : {};
+    const data = await postJson("/api/drc/pareto", body);
+    state.pareto = data;
+    const slider = $("paretoSlider");
+    slider.min = "0";
+    slider.max = String(data.points.length - 1);
+    slider.value = String(data.knee_index);
+    renderParetoPoint(data.knee_index);
+  } catch (err) {
+    console.error("Pareto failed", err);
+  }
+  btn.disabled = false;
+  btn.textContent = "Recompute";
+}
+
+function renderParetoPoint(idx) {
+  if (!state.pareto || !state.pareto.points.length) return;
+  const pt = state.pareto.points[Math.max(0, Math.min(state.pareto.points.length - 1, idx))];
+  const badge = $("paretoKneeBadge");
+  badge.textContent = pt.label;
+  badge.classList.toggle("is-knee", pt.is_knee);
+  $("paretoBoostReadout").textContent = `Boost cap: ${pt.max_boost_db.toFixed(1)} dB`;
+  $("paretoErr").textContent = pt.minimax_err.toFixed(3);
+  $("paretoHeadroom").textContent = `${pt.headroom_loss_db.toFixed(2)} dB`;
+  $("paretoPreRing").textContent = `${pt.max_pre_ring_db.toFixed(1)} dB`;
+  $("paretoPunch").textContent = `${pt.transient_crest_delta_db >= 0 ? "+" : ""}${pt.transient_crest_delta_db.toFixed(2)} dB`;
+
+  $("paretoDots").innerHTML = state.pareto.points
+    .map(
+      (p) => `<div class="pareto-dot ${p.is_knee ? "is-knee" : ""} ${p.index === pt.index ? "is-selected" : ""}"></div>`
+    )
+    .join("");
+}
+
+// ---------------------------------------------------------------------------
+// Guided Tune: DIY Room Treatment Generator
+// ---------------------------------------------------------------------------
+async function fetchTreatmentPlan() {
+  const freqHz = parseFloat($("treatFreq").value || "68");
+  const thicknessCm = parseFloat($("treatThickness").value || "10");
+  const prime = parseInt($("treatPrime").value || "7", 10);
+  try {
+    const plan = await postJson("/api/treatment/plan", {
+      freq_hz: freqHz,
+      thickness_cm: thicknessCm,
+      prime,
+    });
+    state.treatmentPlan = plan;
+    $("mikiStat").textContent = `α @ ${plan.freq_hz.toFixed(0)} Hz = ${plan.miki_alpha_at_target.toFixed(2)}`;
+    $("helmholtzKv").innerHTML =
+      `Slot: ${plan.helmholtz_slat.slot_width_mm} mm<br>` +
+      `Slat: ${plan.helmholtz_slat.slat_width_mm} mm<br>` +
+      `Cavity: ${plan.helmholtz_slat.cavity_depth_cm} cm<br>` +
+      `Tuned: ${plan.helmholtz_slat.tuned_hz} Hz`;
+    $("mlvKv").innerHTML =
+      `Mass: ${plan.mlv_membrane.mass_kg_m2} kg/m²<br>` +
+      `Cavity: ${plan.mlv_membrane.cavity_depth_cm} cm<br>` +
+      `Tuned: ${plan.mlv_membrane.tuned_hz} Hz`;
+    const q = plan.qrd;
+    const cm = plan.coiled_metamaterial;
+    $("qrdKv").innerHTML =
+      `QRD N=${q.prime_n} (${Math.round(q.f_low_hz)}–${Math.round(q.f_high_hz)} Hz)<br>` +
+      `Max depth: ${(q.max_depth_m * 100).toFixed(1)} cm<br>` +
+      `Coiled L: ${(cm.effective_length_m * 100).toFixed(0)} cm<br>` +
+      `Tile depth: ${(cm.outer_thickness_m * 100).toFixed(1)} cm`;
+    drawMikiCurve(plan.miki_freqs_hz, plan.miki_alpha);
+  } catch (err) {
+    console.error("Treatment plan failed", err);
+  }
+}
+
+function drawMikiCurve(freqs, alphas) {
+  const canvas = $("mikiCanvas");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width;
+  const H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+  const pad = 16;
+  const logMin = Math.log10(freqs[0]);
+  const logMax = Math.log10(freqs[freqs.length - 1]);
+
+  ctx.strokeStyle = "rgba(255,255,255,0.08)";
+  ctx.lineWidth = 1;
+  [0.25, 0.5, 0.75, 1.0].forEach((yVal) => {
+    const y = H - pad - yVal * (H - 2 * pad);
+    ctx.beginPath();
+    ctx.moveTo(pad, y);
+    ctx.lineTo(W - pad, y);
+    ctx.stroke();
+  });
+
+  ctx.strokeStyle = "#2dd4bf";
+  ctx.lineWidth = 2.5;
+  ctx.beginPath();
+  freqs.forEach((f, i) => {
+    const x = pad + ((Math.log10(f) - logMin) / (logMax - logMin)) * (W - 2 * pad);
+    const y = H - pad - Math.max(0, Math.min(1, alphas[i])) * (H - 2 * pad);
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  });
+  ctx.stroke();
+}
+
+// ---------------------------------------------------------------------------
+// Pro Lab: Frequency Response Canvas + Telemetry + Exports
+// ---------------------------------------------------------------------------
+function renderProLab(data) {
+  $("proDriftOut").textContent = `${data.drift_ppm.toFixed(2)} ppm`;
+  $("proKnowledgeOut").textContent = `${data.room_knowledge_pct.toFixed(1)}%`;
+  $("proBarkOut").textContent = `${data.bark_quarantined_frames} / ${data.total_frames}`;
+  $("proPreampOut").textContent = `${data.preamp_db.toFixed(1)} dB (${data.headroom_loss_db.toFixed(1)})`;
+  $("proSchroederOut").textContent = `${data.room.schroeder_hz.toFixed(0)} Hz`;
+  $("proGradeClarityOut").textContent = `${data.grade.c50_db.toFixed(1)} / ${data.grade.c80_db.toFixed(1)} dB`;
+
+  const rattleBox = $("proRattleBox");
+  rattleBox.classList.toggle("is-clean", !data.bsr_rattle.detected);
+  $("proRattleTitle").textContent = data.bsr_rattle.detected
+    ? `BSR Alert: ${data.bsr_rattle.source_type || "Detected"}`
+    : "BSR Rattle Check: Clean";
+  $("proRattleBody").textContent = data.bsr_rattle.explanation;
+
+  $("sbirTableBody").innerHTML = data.sbir_notches
+    .map(
+      (n) =>
+        `<tr><td>${n.wall}</td><td>${n.path_diff_m.toFixed(2)}</td><td>${n.delay_ms.toFixed(2)}</td><td>${
+          isFinite(n.f_null_hz) ? n.f_null_hz.toFixed(0) : "—"
+        }</td></tr>`
+    )
+    .join("");
+
+  $("reflectionsTableBody").innerHTML = data.early_reflections
+    .map(
+      (r) =>
+        `<tr><td>${r.wall || "multi"}</td><td>${r.order}</td><td>${r.delay_ms.toFixed(2)}</td><td>${r.level_db_rel.toFixed(1)}</td></tr>`
+    )
+    .join("");
+
+  drawFrPlot(data);
+}
+
+function drawFrPlot(data) {
+  const canvas = $("frPlotCanvas");
+  const ctx = canvas.getContext("2d");
+  const W = canvas.width;
+  const H = canvas.height;
+  ctx.clearRect(0, 0, W, H);
+
+  const padL = 48;
+  const padR = 20;
+  const padT = 18;
+  const padB = 34;
+  const pw = W - padL - padR;
+  const ph = H - padT - padB;
+
+  const fMin = 20;
+  const fMax = 18000;
+  const logMin = Math.log10(fMin);
+  const logMax = Math.log10(fMax);
+  const dbMin = -20;
+  const dbMax = 16;
+
+  const fx = (f) => padL + ((Math.log10(Math.max(fMin, Math.min(fMax, f))) - logMin) / (logMax - logMin)) * pw;
+  const dy = (db) => padT + ((dbMax - Math.max(dbMin, Math.min(dbMax, db))) / (dbMax - dbMin)) * ph;
+
+  // Background grid
+  ctx.strokeStyle = "rgba(255,255,255,0.07)";
+  ctx.lineWidth = 1;
+  ctx.font = "11px monospace";
+  ctx.fillStyle = "rgba(154,164,178,0.85)";
+  ctx.textAlign = "center";
+
+  [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000].forEach((f) => {
+    const x = fx(f);
+    ctx.beginPath();
+    ctx.moveTo(x, padT);
+    ctx.lineTo(x, H - padB);
+    ctx.stroke();
+    ctx.fillText(f >= 1000 ? `${f / 1000}k` : `${f}`, x, H - 12);
+  });
+
+  ctx.textAlign = "right";
+  ctx.textBaseline = "middle";
+  [-15, -10, -5, 0, 5, 10, 15].forEach((db) => {
+    const y = dy(db);
+    ctx.beginPath();
+    ctx.moveTo(padL, y);
+    ctx.lineTo(W - padR, y);
+    ctx.stroke();
+    ctx.fillText(`${db > 0 ? "+" : ""}${db}`, padL - 8, y);
+  });
+
+  // NMP Null-Protected shading bands
+  ctx.fillStyle = "rgba(248, 113, 113, 0.22)";
+  for (let i = 0; i < data.freqs_hz.length - 1; i++) {
+    if (data.nmp_mask[i] < 0.72) {
+      const x0 = fx(data.freqs_hz[i]);
+      const x1 = fx(data.freqs_hz[i + 1]);
+      ctx.fillRect(x0, padT, Math.max(2, x1 - x0), ph);
+    }
+  }
+
+  const drawLine = (vals, color, width, dash = []) => {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.setLineDash(dash);
+    ctx.beginPath();
+    data.freqs_hz.forEach((f, i) => {
+      const x = fx(f);
+      const y = dy(vals[i]);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  drawLine(data.mag_db, "#64748b", 2.0);
+  drawLine(data.target_db, "#f5a623", 1.8, [6, 5]);
+  drawLine(data.corrected_db, "#2dd4bf", 2.8);
+}
+
+async function loadExportPreview(format) {
+  state.activeExportFormat = format;
+  document.querySelectorAll("#exportFormatTabs .chip-btn").forEach((b) => {
+    b.classList.toggle("is-active", b.dataset.fmt === format);
+  });
+  try {
+    const resp = await postJson("/api/export", { format });
+    state.activeExportArtifact = resp;
+    $("exportCodeViewer").textContent = resp.content;
+  } catch (err) {
+    $("exportCodeViewer").textContent = `Export failed: ${err.message}`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Wire up events & boot
+// ---------------------------------------------------------------------------
+function initEvents() {
+  $("btnVelvetScan").addEventListener("click", runLiveVelvetScan);
+  $("btnCompareBefore").addEventListener("click", () => {
+    state.compareMode = "before";
+    $("btnCompareBefore").classList.add("is-active");
+    $("btnCompareAfter").classList.remove("is-active");
+    renderSoundScore();
+  });
+  $("btnCompareAfter").addEventListener("click", () => {
+    state.compareMode = "after";
+    $("btnCompareAfter").classList.add("is-active");
+    $("btnCompareBefore").classList.remove("is-active");
+    renderSoundScore();
+  });
+
+  $("btnTasteA").addEventListener("click", () => fetchNextPreference("a"));
+  $("btnTasteTie").addEventListener("click", () => fetchNextPreference("tie"));
+  $("btnTasteB").addEventListener("click", () => fetchNextPreference("b"));
+
+  $("btnMagicDownload").addEventListener("click", async () => {
+    const fmt = $("magicExportSelect").value;
+    try {
+      const resp = await postJson("/api/export", { format: fmt });
+      downloadText(resp.filename, resp.content);
+      $("magicExportFeedback").textContent = `Downloaded ${resp.filename}`;
+    } catch (err) {
+      $("magicExportFeedback").textContent = "Could not download right now.";
+    }
+  });
+
+  $("modalFreqSlider").addEventListener("input", scheduleHeatmapRefresh);
+  ["roomLx", "roomLy", "roomLz"].forEach((id) => {
+    $(id).addEventListener("change", scheduleHeatmapRefresh);
+  });
+
+  $("btnPlacementStep").addEventListener("click", proposePlacementMove);
+  $("btnPlacementReset").addEventListener("click", resetPlacement);
+
+  $("btnParetoCompute").addEventListener("click", fetchPareto);
+  $("paretoSlider").addEventListener("input", (e) => {
+    renderParetoPoint(parseInt(e.target.value, 10));
+  });
+
+  $("btnComputeTreatment").addEventListener("click", fetchTreatmentPlan);
+  $("btnDownloadStl").addEventListener("click", () => {
+    if (state.treatmentPlan) {
+      downloadText(`openschroeder_qrd_n${state.treatmentPlan.qrd.prime_n}.stl`, state.treatmentPlan.qrd_stl);
+    }
+  });
+  $("btnDownloadScad").addEventListener("click", () => {
+    if (state.treatmentPlan) {
+      downloadText(`openschroeder_qrd_n${state.treatmentPlan.qrd.prime_n}.scad`, state.treatmentPlan.qrd_openscad);
+    }
+  });
+  $("btnDownloadCoiled").addEventListener("click", () => {
+    if (state.treatmentPlan) {
+      downloadText(`openschroeder_coiled_${Math.round(state.treatmentPlan.freq_hz)}hz.scad`, state.treatmentPlan.coiled_openscad);
+    }
+  });
+
+  $("btnProRescan").addEventListener("click", runQuickScanSilently);
+
+  document.querySelectorAll("#exportFormatTabs .chip-btn").forEach((btn) => {
+    btn.addEventListener("click", () => loadExportPreview(btn.dataset.fmt));
+  });
+  $("btnExportDownload").addEventListener("click", () => {
+    if (state.activeExportArtifact) {
+      downloadText(state.activeExportArtifact.filename, state.activeExportArtifact.content);
+    }
+  });
+  $("btnExportCopy").addEventListener("click", async () => {
+    if (state.activeExportArtifact && navigator.clipboard) {
+      await navigator.clipboard.writeText(state.activeExportArtifact.content);
+      $("btnExportCopy").textContent = "Copied!";
+      setTimeout(() => ($("btnExportCopy").textContent = "Copy"), 1200);
+    }
+  });
+}
+
+initTabs();
+initEvents();
+checkHealth();
+runQuickScanSilently();
+fetchNextPreference();

@@ -1,0 +1,15 @@
+[package]
+name = "openschroeder-virtual-rig"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Deterministic AcousticPlant simulator and VirtualAudioBackend for end-to-end testing without hardware"
+
+[dependencies]
+openschroeder-core.workspace = true
+rubato.workspace = true
+ringbuf.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

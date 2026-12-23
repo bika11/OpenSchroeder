@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/dsp-core",
+    "crates/bundle-io",
+    "crates/virtual-rig",
+    "crates/io-and-targets",
+    "crates/dsp-cli",
+    "crates/app-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+authors = ["Ante Bikic <bikicole@gmail.com>", "OpenSchroeder Contributors"]
+repository = "https://github.com/bika11/OpenSchroeder"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+rustfft = "6"
+realfft = "3"
+rubato = "0.16"
+nalgebra = "0.33"
+clarabel = "0.9"
+rand = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+sha2 = "0.10"
+hound = "3.5"
+ringbuf = "0.4"
+ebur128 = "0.1"
+cpal = "0.15"
+assert_no_alloc = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.7", features = ["ws"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+openschroeder-core = { path = "crates/dsp-core" }
+openschroeder-bundle = { path = "crates/bundle-io" }
+openschroeder-virtual-rig = { path = "crates/virtual-rig" }
+openschroeder-io = { path = "crates/io-and-targets" }
