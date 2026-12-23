@@ -9,7 +9,7 @@ use axum::{
     },
     http::StatusCode,
     response::IntoResponse,
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use clap::{Parser, ValueEnum};
@@ -21,6 +21,7 @@ use tower_http::services::ServeDir;
 
 mod dsp_api;
 mod live_api;
+mod setup_api;
 
 use dsp_api::{
     compute_drc_pareto, compute_modal_heatmap, compute_placement_step, compute_preference_next,
@@ -71,6 +72,7 @@ pub struct AppState {
     pub active_taste: RwLock<TasteParams>,
     pub active_room: RwLock<RoomProfile>,
     pub probe_player: LiveProbePlayer,
+    pub session: RwLock<setup_api::StudioSession>,
 }
 
 impl AppState {
@@ -82,6 +84,42 @@ impl AppState {
             active_taste: RwLock::new(TasteParams::HARMAN_PRIOR),
             active_room: RwLock::new(RoomProfile::default()),
             probe_player: LiveProbePlayer::new(),
+            session: RwLock::new(setup_api::StudioSession::default()),
+        }
+    }
+
+    pub fn from_disk(backend: AudioBackendMode) -> Self {
+        let sess = setup_api::load_studio_session();
+        let active_room = sess.room.clone();
+        let active_scan = sess
+            .active_run_id
+            .as_deref()
+            .and_then(|id| sess.runs.iter().find(|r| r.id == id))
+            .map(|r| r.scan.clone());
+        let active_corr = active_scan.as_ref().map(|s| CanonicalCorrection {
+            sample_rate: 48_000,
+            preamp_db: s.preamp_db,
+            label: "Active Studio Run".to_string(),
+            estimated_headroom_loss_db: s.headroom_loss_db,
+            max_pre_ring_db: -42.0,
+            transient_crest_delta_db: 0.0,
+            channels: vec![openschroeder_core::types::CanonicalChannelCorrection {
+                channel: "L".to_string(),
+                biquads: s.biquads.clone(),
+                fir_taps: None,
+                fir_sample_rate: 48_000,
+                delay_ms: 0.0,
+                invert_polarity: false,
+            }],
+        });
+        Self {
+            backend,
+            last_scan: RwLock::new(active_scan),
+            last_correction: RwLock::new(active_corr),
+            active_taste: RwLock::new(TasteParams::HARMAN_PRIOR),
+            active_room: RwLock::new(active_room),
+            probe_player: LiveProbePlayer::new(),
+            session: RwLock::new(sess),
         }
     }
 }
@@ -348,6 +386,23 @@ pub fn build_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/api/treatment/plan", post(api_treatment_plan))
         .route("/api/export", post(api_export))
         .route("/api/room", get(live_api::api_get_room).post(live_api::api_set_room))
+        .route("/api/setup", get(setup_api::api_get_setup).post(setup_api::api_update_setup))
+        .route(
+            "/api/setup/photo",
+            post(setup_api::api_upload_photo).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
+        .route(
+            "/api/setup/photo/:id",
+            get(setup_api::api_get_photo).delete(setup_api::api_delete_photo),
+        )
+        .route(
+            "/api/setup/import",
+            post(setup_api::api_import_settings).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/api/runs", get(setup_api::api_list_runs))
+        .route("/api/runs/:id/select", post(setup_api::api_select_run))
+        .route("/api/runs/:id", delete(setup_api::api_delete_run))
+        .route("/api/target/tune", post(setup_api::api_target_tune))
         .route("/api/audio/stem/:name", get(live_api::api_audio_stem))
         .route("/api/live/probe/start", post(live_api::api_live_probe_start))
         .route("/api/live/probe/stop", post(live_api::api_live_probe_stop))
@@ -384,7 +439,7 @@ async fn main() {
         .parse()
         .expect("invalid --host or --port");
 
-    let state = Arc::new(AppState::new(cli.audio_backend));
+    let state = Arc::new(AppState::from_disk(cli.audio_backend));
     let app = build_router(state, cli.web_dir.clone());
 
     println!(
@@ -634,6 +689,7 @@ mod tests {
                 pcm_ref: None,
                 voice_dsp_disabled: true,
                 is_verification: false,
+                silence_s: None,
             }),
         )
         .await
@@ -657,6 +713,7 @@ mod tests {
         assert!(!mt.freqs_hz.is_empty());
 
         // 4. Temp-dir PipeWire apply -> status -> bypass
+        let _guard = TEST_DATA_DIR_LOCK.lock().await;
         let tmp = std::env::temp_dir().join(format!(
             "openschroeder_srv_pw_{}",
             std::process::id()
@@ -820,6 +877,7 @@ mod tests {
                 pcm_ref: None,
                 voice_dsp_disabled: true,
                 is_verification: false,
+                silence_s: None,
             }),
         )
         .await
@@ -888,6 +946,7 @@ mod tests {
                 pcm_ref: None,
                 voice_dsp_disabled: true,
                 is_verification: false,
+                silence_s: None,
             }),
         )
         .await
@@ -936,6 +995,7 @@ mod tests {
                 pcm_ref: None,
                 voice_dsp_disabled: true,
                 is_verification: false,
+                silence_s: None,
             }),
         )
         .await
@@ -974,6 +1034,7 @@ mod tests {
                 pcm_ref: None,
                 voice_dsp_disabled: true,
                 is_verification: false,
+                silence_s: None,
             }),
         )
         .await
@@ -989,6 +1050,7 @@ mod tests {
                 pcm_ref: None,
                 voice_dsp_disabled: true,
                 is_verification: true,
+                silence_s: None,
             }),
         )
         .await
@@ -998,5 +1060,218 @@ mod tests {
         assert!(verified.scan.verified_score_after.is_some());
         assert!(verified.scan.verified_mag_db.is_some());
         assert_eq!(verified.scan.verified_source.as_deref(), Some("measured_phone_mic"));
+    }
+
+    static TEST_DATA_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn encode_test_b64(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 0x3F) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn photo_upload_saves_image_and_runs_offline_ocr() {
+        use axum::extract::Path;
+        let _guard = TEST_DATA_DIR_LOCK.lock().await;
+        let tmp = std::env::temp_dir().join(format!(
+            "openschroeder_test_photo_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("OPENSCHROEDER_DATA_DIR", &tmp);
+
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+        // Minimal valid 1x1 PNG bytes.
+        let png_bytes: &[u8] = &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0x90, 0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08,
+            0xD7, 0x63, 0xF8, 0xCF, 0xC0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xDD, 0x8D,
+            0xB0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ];
+        let uploaded = setup_api::api_upload_photo(
+            State(state.clone()),
+            Json(setup_api::PhotoUploadRequest {
+                filename: "amp.png".to_string(),
+                tag: "amp".to_string(),
+                data_base64: encode_test_b64(png_bytes),
+            }),
+        )
+        .await
+        .expect("photo upload should succeed")
+        .0;
+
+        assert_eq!(uploaded.mime, "image/png");
+        assert_eq!(uploaded.tag, "amp");
+        assert_eq!(uploaded.size_bytes, png_bytes.len());
+
+        let get_resp = setup_api::api_get_photo(Path(uploaded.id.clone()))
+            .await
+            .expect("get photo should succeed");
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let fetched = axum::body::to_bytes(get_resp.into_body(), 1024 * 1024)
+            .await
+            .expect("read photo bytes");
+        assert_eq!(&fetched[..], png_bytes);
+
+        let _ = setup_api::api_delete_photo(State(state.clone()), Path(uploaded.id.clone())).await;
+        assert!(setup_api::api_get_photo(Path(uploaded.id)).await.is_err());
+        assert!(state.session.read().await.photos.is_empty());
+
+        std::env::remove_var("OPENSCHROEDER_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn settings_import_parses_eqapo_and_rew_files() {
+        let _guard = TEST_DATA_DIR_LOCK.lock().await;
+        let tmp = std::env::temp_dir().join(format!(
+            "openschroeder_test_import_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("OPENSCHROEDER_DATA_DIR", &tmp);
+
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+
+        let eqapo_text = "\
+Preamp: -3.5 dB
+Filter 1: ON PK Fc 68 Hz Gain -4.0 dB Q 4.5
+Filter 2: ON LS Fc 110 Hz Gain 2.0 dB Q 0.71
+Filter 3: OFF PK Fc 2500 Hz Gain 1.5 dB Q 2.0
+";
+        let eq_resp = setup_api::api_import_settings(
+            State(state.clone()),
+            Json(setup_api::ImportSettingsRequest {
+                filename: "current_eq.txt".to_string(),
+                content: eqapo_text.to_string(),
+            }),
+        )
+        .await
+        .expect("eqapo import should succeed")
+        .0;
+        assert_eq!(eq_resp.kind, "eq_settings");
+        let eq = eq_resp.imported_eq.expect("imported_eq should be present");
+        assert_eq!(eq.format, "equalizer_apo");
+        assert!((eq.preamp_db - (-3.5)).abs() < 0.05);
+        assert_eq!(eq.bands.len(), 2, "OFF filter should be skipped");
+        assert_eq!(eq.bands[1].kind, openschroeder_core::types::BiquadKind::LowShelf);
+
+        let mut rew_lines = vec!["* REW synthetic curve".to_string()];
+        for i in 0..48 {
+            let f = 30.0 * (16_000.0_f64 / 30.0).powf(i as f64 / 47.0);
+            let m = 75.0 + 3.0 * (-(f - 70.0).powi(2) / (2.0 * 20.0_f64.powi(2))).exp();
+            rew_lines.push(format!("{f:.2} {m:.2} 0.0"));
+        }
+        let rew_resp = setup_api::api_import_settings(
+            State(state.clone()),
+            Json(setup_api::ImportSettingsRequest {
+                filename: "room_rew.txt".to_string(),
+                content: rew_lines.join("\n"),
+            }),
+        )
+        .await
+        .expect("rew import should succeed")
+        .0;
+        assert_eq!(rew_resp.kind, "rew_measurement");
+        let run = rew_resp.imported_run.expect("imported_run should be present");
+        assert_eq!(run.data_source, "imported_rew");
+        assert_eq!(state.session.read().await.runs.len(), 1);
+
+        std::env::remove_var("OPENSCHROEDER_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn ess_phone_mic_mode_recovers_flat_response_and_snr() {
+        let _guard = TEST_DATA_DIR_LOCK.lock().await;
+        let tmp = std::env::temp_dir().join(format!(
+            "openschroeder_test_ess_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::env::set_var("OPENSCHROEDER_DATA_DIR", &tmp);
+
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+        let fs = 48_000u32;
+        let (probe, _, _, _) = live_api::build_ess_probe_signal(fs);
+        let silence_len = fs as usize;
+        let mut pcm = Vec::with_capacity(silence_len + probe.len());
+        for i in 0..silence_len {
+            // Tiny deterministic noise floor (~-72 dBFS)
+            pcm.push(0.00025 * ((i as f32 * 0.73).sin()));
+        }
+        for s in &probe {
+            pcm.push(*s as f32);
+        }
+
+        let r1 = live_api::api_live_analyze_pcm(
+            State(state.clone()),
+            Json(live_api::AnalyzePcmRequest {
+                sample_rate: fs,
+                mode: "ess".to_string(),
+                pcm_mic: pcm.clone(),
+                pcm_ref: None,
+                voice_dsp_disabled: true,
+                is_verification: false,
+                silence_s: Some(1.0),
+            }),
+        )
+        .await
+        .expect("ess run 1 should succeed")
+        .0;
+
+        assert_eq!(r1.scan.data_source, "measured_phone_sweep");
+        let m1 = r1.scan.metrics.as_ref().expect("metrics should be present");
+        let snr = m1.snr_db.expect("snr_db should be measured");
+        assert!(snr > 25.0, "expected high SNR on clean ESS sweep, got {snr}");
+
+        let r2 = live_api::api_live_analyze_pcm(
+            State(state.clone()),
+            Json(live_api::AnalyzePcmRequest {
+                sample_rate: fs,
+                mode: "ess".to_string(),
+                pcm_mic: pcm,
+                pcm_ref: None,
+                voice_dsp_disabled: true,
+                is_verification: false,
+                silence_s: Some(1.0),
+            }),
+        )
+        .await
+        .expect("ess run 2 should succeed")
+        .0;
+
+        let m2 = r2.scan.metrics.as_ref().expect("metrics on run 2");
+        let rep = m2
+            .repeatability_rms_db
+            .expect("repeatability_rms_db should be computed against run 1");
+        assert!(
+            rep <= 0.5,
+            "expected identical ESS sweeps to repeat within 0.5 dB, got {rep}"
+        );
+
+        std::env::remove_var("OPENSCHROEDER_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

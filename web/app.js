@@ -1,30 +1,22 @@
 import { RoomDollhouse3D } from "./dollhouse3d.js";
 
+const RING_CIRC = 2 * Math.PI * 82;
+const $ = (id) => document.getElementById(id);
+
 const state = {
+  step: "setup",
+  session: null,
   scan: null,
-  compareMode: "before",
-  pareto: null,
-  placementHistory: [],
-  preferenceChoices: [],
-  currentPair: null,
-  treatmentPlan: null,
+  activeRunId: null,
+  runs: [],
+  pwLiveActive: false,
   activeExportFormat: "pipewire",
   activeExportArtifact: null,
-  activeStem: "walking_bass",
-  audioEl: null,
   dollhouse: null,
   ghostSpeaker: null,
-  ws: null,
-  room: null,
-  pwLiveActive: false,
-  hasMeasured: false,
-  hasCompared: false,
+  placementHistory: [],
+  treatmentPlan: null,
 };
-
-const GAUGE_CIRC = 2 * Math.PI * 92;
-const RING_CIRC = 2 * Math.PI * 82;
-
-const $ = (id) => document.getElementById(id);
 
 async function postJson(url, body = {}) {
   const res = await fetch(url, {
@@ -52,34 +44,37 @@ function downloadText(filename, content, mime = "text/plain;charset=utf-8") {
 }
 
 // ---------------------------------------------------------------------------
-// Tab Navigation
+// Navigation: 4 clean steps + quarantined 3D & Lab tab
 // ---------------------------------------------------------------------------
-function initTabs() {
-  document.querySelectorAll(".pill[data-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.tab;
-      document.querySelectorAll(".pill[data-tab]").forEach((p) => {
-        const active = p.dataset.tab === target;
-        p.classList.toggle("is-active", active);
-        p.setAttribute("aria-selected", active ? "true" : "false");
-      });
-      document.querySelectorAll(".view").forEach((v) => {
-        v.classList.toggle("is-active", v.id === `view-${target}`);
-      });
-      if (target === "guided") {
-        refreshModalHeatmap();
-        if (!state.pareto) fetchPareto();
-        if (!state.treatmentPlan) fetchTreatmentPlan();
-      } else if (target === "pro") {
-        if (state.scan) drawFrPlot(state.scan);
-        loadExportPreview(state.activeExportFormat);
-      }
-    });
+function goToStep(step) {
+  state.step = step;
+  const isLab = step === "lab";
+  $("view-magic").classList.toggle("is-active", !isLab);
+  $("view-lab").classList.toggle("is-active", isLab);
+  $("btnToggleLab").classList.toggle("is-active", isLab);
+
+  document.querySelectorAll(".pill[data-step]").forEach((p) => {
+    const active = p.dataset.step === step;
+    p.classList.toggle("is-active", active);
+    p.setAttribute("aria-selected", active ? "true" : "false");
   });
+  document.querySelectorAll(".studio-step").forEach((s) => {
+    s.classList.toggle("is-active", s.id === `step-${step}`);
+  });
+
+  if (step === "findings") {
+    drawFrPlot(state.scan);
+  } else if (step === "apply") {
+    loadExportPreview(state.activeExportFormat);
+    refreshPipeWireStatus();
+  } else if (step === "lab") {
+    refreshModalHeatmap();
+    if (!state.treatmentPlan) fetchTreatmentPlan();
+  }
 }
 
 // ---------------------------------------------------------------------------
-// Health check
+// Health & Persistent Session Loading
 // ---------------------------------------------------------------------------
 async function checkHealth() {
   try {
@@ -87,791 +82,522 @@ async function checkHealth() {
     const data = await res.json();
     $("serverStatus").textContent = `Ready · v${data.version} · ${data.audio_devices_count} audio devices`;
     $("backendLabel").textContent = data.backend === "live" ? "Live Audio" : "Virtual Rig";
-  } catch (err) {
+  } catch (_) {
     $("serverStatus").textContent = "Server offline";
-    console.error(err);
   }
 }
 
-// ---------------------------------------------------------------------------
-// Magic Mode rendering
-// ---------------------------------------------------------------------------
-function renderSoundScore() {
-  if (!state.scan) return;
-  const hasVerified = Boolean(state.scan.verified_score_after);
-  if ($("btnCompareVerified")) {
-    $("btnCompareVerified").hidden = !hasVerified;
-    $("btnCompareVerified").disabled = !hasVerified;
-  }
-  if ($("btnVerifyAfter")) {
-    $("btnVerifyAfter").disabled = Boolean(state.scan.is_simulated);
-  }
-
-  let card = state.scan.magic.sound_score;
-  let caption = state.scan.is_simulated ? "Simulated demo (before)" : "Before (measured)";
-  if (state.compareMode === "verified" && state.scan.verified_score_after) {
-    card = state.scan.verified_score_after;
-    caption = "After (verified live!)";
-  } else if (state.compareMode === "after") {
-    card = state.scan.magic.sound_score_after;
-    caption = state.scan.is_simulated ? "Simulated demo (after)" : "After (predicted)";
-  }
-
-  const score = Math.round(card.score);
-  $("magicScoreValue").textContent = score;
-  $("magicScoreState").textContent = caption;
-
-  const offset = GAUGE_CIRC * (1 - Math.max(0, Math.min(100, card.score)) / 100);
-  $("scoreGaugeCircle").style.strokeDashoffset = offset.toFixed(2);
-
-  const setBar = (fillId, valId, value) => {
-    const rounded = Math.round(value);
-    $(valId).textContent = `${rounded}`;
-    $(fillId).style.width = `${Math.max(4, Math.min(100, rounded))}%`;
-  };
-  setBar("barBassFill", "barBassVal", card.bars.bass);
-  setBar("barVocalsFill", "barVocalsVal", card.bars.vocals);
-  setBar("barBalanceFill", "barBalanceVal", card.bars.balance);
-  setBar("barClarityFill", "barClarityVal", card.bars.clarity);
-
-  $("quickWinTitle").textContent = card.quick_win.title;
-  $("quickWinAction").textContent = card.quick_win.action;
-  $("quickWinGain").textContent = `Estimated boost: +${Math.round(card.quick_win.estimated_gain_points)} points`;
-  $("magicAnalogTip").textContent = state.scan.magic.analog_knobs.summary;
-  $("magicKnowledgePct").textContent =
-    state.scan.room_knowledge_pct != null ? `${Math.round(state.scan.room_knowledge_pct)}%` : "—";
-  $("magicBarkSkipped").textContent = `${state.scan.bark_quarantined_frames}`;
-}
-
-function updateProvenanceBanner(scan) {
-  const el = $("provenanceBanner");
-  if (!el) return;
-  el.classList.remove("is-empty", "is-measured", "is-verified", "is-simulated");
-  if (!scan) {
-    el.classList.add("is-empty");
-    el.textContent = "Not measured yet — pick your speaker type and tap Measure to capture real room data.";
-  } else if (scan.verified_score_after) {
-    el.classList.add("is-verified");
-    const b = Math.round(scan.magic.sound_score.score);
-    const v = Math.round(scan.verified_score_after.score);
-    const d = v - b;
-    el.textContent = `✅ VERIFIED LIVE · Before ${b} → Verified After ${v} (${d >= 0 ? "+" : ""}${d} pts measured with your mic!)`;
-  } else if (scan.is_simulated || scan.data_source === "simulated_demo") {
-    el.classList.add("is-simulated");
-    el.textContent = "⚠️ SIMULATED DEMO DATA — Virtual test room (not your real room).";
-  } else if (scan.data_source === "measured_laptop_sweep") {
-    el.classList.add("is-measured");
-    el.textContent = "✅ MEASURED LIVE · Laptop Sweep (real room response, echoes & rattle check).";
-  } else {
-    el.classList.add("is-measured");
-    el.textContent = "✅ MEASURED LIVE · Phone Mic (level balance only — run a Laptop Sweep for echoes & rattles).";
-  }
-}
-
-function updateMagicArrow(dxCm, dyCm) {
-  const angleDeg = (Math.atan2(dxCm, dyCm) * 180) / Math.PI;
-  const distCm = Math.round(Math.hypot(dxCm, dyCm));
-  $("magicArrowGroup").setAttribute("transform", `rotate(${angleDeg.toFixed(1)} 40 40)`);
-  $("magicMoveDelta").textContent = `${distCm} cm`;
-}
-
-// ---------------------------------------------------------------------------
-// Real-time WebSocket Velvet Scan + Real DSP Scan
-// ---------------------------------------------------------------------------
-function runLiveVelvetScan() {
-  const injectBark = $("toggleDogBark").checked;
-  const injectRattle = $("proInjectRattle") ? $("proInjectRattle").checked : true;
-  const driftPpm = $("proDriftPpm") ? parseFloat($("proDriftPpm").value || "47") : 47;
-
-  const btn = $("btnVelvetScan");
-  btn.disabled = true;
-  btn.textContent = "Listening to your room...";
-
-  const arc = $("captureRingArc");
-  const svg = arc.closest("svg");
-  svg.classList.add("is-scanning");
-  arc.classList.remove("is-skip");
-  arc.style.strokeDashoffset = RING_CIRC.toFixed(2);
-  $("capturePct").textContent = "0%";
-  $("captureStatus").textContent = "Starting soft room check...";
-
-  if (state.ws) {
-    try { state.ws.close(); } catch (_) {}
-  }
-
-  const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const wsUrl = `${proto}//${location.host}/ws/live?inject_bark=${injectBark}&ticks=16`;
-  const ws = new WebSocket(wsUrl);
-  state.ws = ws;
-
-  // Kick off the real Rust DSP scan in parallel so data lands cleanly as the ring finishes.
-  const scanPromise = postJson("/api/virtual/scan", {
-    inject_bark: injectBark,
-    drift_ppm: driftPpm,
-    inject_rattle: injectRattle,
-  });
-
-  ws.onmessage = async (event) => {
-    const tick = JSON.parse(event.data);
-    const offset = RING_CIRC * (1 - tick.progress_pct / 100);
-    arc.style.strokeDashoffset = offset.toFixed(2);
-    arc.classList.toggle("is-skip", tick.quarantined);
-    $("capturePct").textContent = `${Math.round(tick.progress_pct)}%`;
-    $("captureStatus").textContent = tick.status_text;
-    $("magicBarkSkipped").textContent = `${tick.bark_count}`;
-    $("magicKnowledgePct").textContent = `${Math.round(tick.room_knowledge_pct)}%`;
-
-    if (tick.done) {
-      svg.classList.remove("is-scanning");
-      arc.classList.remove("is-skip");
-      try {
-        const data = await scanPromise;
-        applyScanData(data);
-      } catch (err) {
-        $("captureStatus").textContent = "Scan failed — try again";
-        console.error(err);
-      }
-      btn.disabled = false;
-      btn.textContent = "✨ 15-Second Velvet Scan";
-    }
-  };
-
-  ws.onerror = async () => {
-    svg.classList.remove("is-scanning");
-    try {
-      const data = await scanPromise;
-      applyScanData(data);
-      $("capturePct").textContent = "100%";
-      $("captureStatus").textContent = "Room captured cleanly!";
-    } catch (err) {
-      console.error(err);
-    }
-    btn.disabled = false;
-    btn.textContent = "✨ 15-Second Velvet Scan";
-  };
-}
-
-function applyScanData(data) {
-  state.scan = data;
-  updateProvenanceBanner(data);
-  if (data.verified_score_after) {
-    state.compareMode = "verified";
-    if ($("btnCompareBefore")) $("btnCompareBefore").classList.remove("is-active");
-    if ($("btnCompareAfter")) $("btnCompareAfter").classList.remove("is-active");
-    if ($("btnCompareVerified")) {
-      $("btnCompareVerified").hidden = false;
-      $("btnCompareVerified").disabled = false;
-      $("btnCompareVerified").classList.add("is-active");
-    }
-  }
-  renderSoundScore();
-  renderProLab(data);
-  if (data.action_plan) {
-    renderActionPlan(data.action_plan);
-    if (Array.isArray(data.action_plan.ghost_move) && data.action_plan.ghost_move.length === 2) {
-      state.ghostSpeaker = { x: data.action_plan.ghost_move[0], y: data.action_plan.ghost_move[1] };
-      if (state.dollhouse) {
-        state.dollhouse.setState({ ghostSpeaker: state.ghostSpeaker });
-      }
-    }
-  }
-  if (document.getElementById("view-pro").classList.contains("is-active")) {
-    loadExportPreview(state.activeExportFormat);
-  }
-}
-
-function setJourneyStep(doneCount) {
-  const steps = [$("guideStep1"), $("guideStep2"), $("guideStep3")];
-  steps.forEach((el, idx) => {
-    if (!el) return;
-    el.classList.remove("is-done", "is-current");
-    if (idx < doneCount) el.classList.add("is-done");
-    else if (idx === doneCount) el.classList.add("is-current");
-  });
-}
-
-function renderActionPlan(plan) {
-  const list = $("actionPlanList");
-  const badge = $("signalQualityBadge");
-  if (!list || !plan) return;
-  if (badge) {
-    badge.classList.remove("is-good", "is-warn", "is-bad");
-    if (plan.signal_quality === "good") {
-      badge.classList.add("is-good");
-      badge.textContent = "Good level";
-    } else if (plan.signal_quality === "clipped") {
-      badge.classList.add("is-bad");
-      badge.textContent = "Too loud — lower volume slightly";
-    } else {
-      badge.classList.add("is-warn");
-      badge.textContent = "Too quiet — turn speakers up slightly";
-    }
-  }
-  list.innerHTML = "";
-  (plan.actions || []).forEach((item) => {
-    const card = document.createElement("div");
-    card.className = "action-item";
-
-    const top = document.createElement("div");
-    top.className = "action-item-top";
-    const imp = document.createElement("span");
-    imp.className = "action-badge";
-    imp.textContent = item.impact_label;
-    top.appendChild(imp);
-
-    const title = document.createElement("h3");
-    title.className = "action-title";
-    title.textContent = item.title;
-
-    const detail = document.createElement("p");
-    detail.className = "action-detail";
-    detail.textContent = item.detail;
-
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = item.cta_action === "apply_pipewire"
-      ? "btn-primary btn-sm action-cta"
-      : "btn-ghost btn-sm action-cta";
-    if (item.cta_action === "apply_pipewire" && state.pwLiveActive) {
-      btn.textContent = "✅ Live on Speakers (Tap to Turn Off)";
-      btn.addEventListener("click", bypassPipeWire);
-    } else {
-      btn.textContent = item.cta_label;
-      btn.addEventListener("click", () => handleActionCta(item.cta_action, plan));
-    }
-
-    card.appendChild(top);
-    card.appendChild(title);
-    card.appendChild(detail);
-    card.appendChild(btn);
-    list.appendChild(card);
-  });
-}
-
-function handleActionCta(action, plan) {
-  if (action === "enter_room_dims") {
-    const tab = $("tab-guided");
-    if (tab) tab.click();
-    setTimeout(() => {
-      const lx = $("roomLx");
-      if (lx) {
-        lx.scrollIntoView({ behavior: "smooth", block: "center" });
-        lx.focus();
-      }
-    }, 100);
-  } else if (action === "show_3d") {
-    if (plan && Array.isArray(plan.ghost_move) && plan.ghost_move.length === 2) {
-      state.ghostSpeaker = { x: plan.ghost_move[0], y: plan.ghost_move[1] };
-    }
-    const tab = $("tab-guided");
-    if (tab) tab.click();
-    setTimeout(refreshModalHeatmap, 80);
-  } else if (action === "open_treatment") {
-    const tab = $("tab-guided");
-    if (tab) tab.click();
-    setTimeout(() => {
-      const target = $("treatFreq");
-      if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 120);
-  } else if (action === "apply_pipewire") {
-    applyPipeWire();
-  }
-}
-
-async function fetchRoomProfile() {
+async function loadSession() {
   try {
-    const res = await fetch("/api/room");
+    const res = await fetch("/api/setup");
     if (!res.ok) return;
-    const room = await res.json();
-    applyRoomProfileUI(room);
-  } catch (_) {}
+    const sess = await res.json();
+    state.session = sess;
+    state.runs = sess.runs || [];
+    state.activeRunId = sess.active_run_id || null;
+    applyRoomUI(sess.room);
+    if ($("gearNotesInput")) $("gearNotesInput").value = sess.gear_notes || "";
+    const d = sess.current_dials || {};
+    $("hasToneControls").checked = Boolean(d.has_tone_controls);
+    $("currBassDb").value = String(d.bass_db ?? 0);
+    $("currTrebleDb").value = String(d.treble_db ?? 0);
+    if (d.sub_gain_db != null) $("currSubGainDb").value = String(d.sub_gain_db);
+    if (d.sub_crossover_hz != null) $("currSubXoverHz").value = String(d.sub_crossover_hz);
+    toggleDialVisibility();
+    renderPhotos(sess.photos || []);
+    if (sess.imported_eq) {
+      $("importSummary").textContent = sess.imported_eq.summary;
+    }
+    renderRunsList();
+    const activeRun = state.runs.find((r) => r.id === state.activeRunId);
+    if (activeRun && activeRun.scan) {
+      applyScan(activeRun.scan);
+    } else {
+      updateProvenance(null);
+      drawFrPlot(null);
+    }
+  } catch (err) {
+    console.warn("Session load failed", err);
+  }
 }
 
-function applyRoomProfileUI(room) {
-  state.room = room;
-  if ($("roomLx")) $("roomLx").value = String(room.lx);
-  if ($("roomLy")) $("roomLy").value = String(room.ly);
-  if ($("roomLz")) $("roomLz").value = String(room.lz);
-  if ($("spkX") && room.speaker) $("spkX").value = String(room.speaker[0]);
-  if ($("spkY") && room.speaker) $("spkY").value = String(room.speaker[1]);
-  if ($("micX") && room.mic) $("micX").value = String(room.mic[0]);
-  if ($("micY") && room.mic) $("micY").value = String(room.mic[1]);
+function applyRoomUI(room) {
+  if (!room) return;
   document.querySelectorAll(".spk-chip").forEach((b) => {
     b.classList.toggle("is-active", b.dataset.spk === room.speaker_type);
   });
-  const statusEl = $("roomDimsStatus");
-  if (statusEl) {
-    statusEl.textContent = room.geometry_measured
-      ? `Measured room: ${room.lx} × ${room.ly} × ${room.lz} m`
-      : "Room size: Not measured yet (optional)";
+  $("roomLx").value = String(room.lx);
+  $("roomLy").value = String(room.ly);
+  $("roomLz").value = String(room.lz);
+  $("spkX").value = String(room.speaker[0]);
+  $("spkY").value = String(room.speaker[1]);
+  $("micX").value = String(room.mic[0]);
+  $("micY").value = String(room.mic[1]);
+  $("roomDimsStatus").textContent = room.geometry_measured
+    ? `Measured: ${room.lx} × ${room.ly} × ${room.lz} m`
+    : "Not measured yet";
+  toggleDialVisibility(room.speaker_type);
+}
+
+function toggleDialVisibility(spkType) {
+  const activeType =
+    spkType ||
+    (document.querySelector(".spk-chip.is-active")?.dataset.spk ?? "bookshelf");
+  const isLaptop = activeType === "laptop";
+  const hasSub = activeType === "subwoofer";
+  $("currentDialsBox").hidden = isLaptop;
+  $("dialsInputsRow").hidden = isLaptop || !$("hasToneControls").checked;
+  $("subInputsRow").hidden = !hasSub;
+}
+
+// ---------------------------------------------------------------------------
+// Step 1: Photo Upload + Offline OCR, Gear Setup & Settings Import
+// ---------------------------------------------------------------------------
+async function handlePhotoUpload(file) {
+  if (!file) return;
+  $("photoStatus").textContent = "Uploading & reading printed labels offline...";
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result));
+      r.onerror = reject;
+      r.readAsDataURL(file);
+    });
+    const photo = await postJson("/api/setup/photo", {
+      filename: file.name,
+      tag: $("photoTagSelect").value,
+      data_base64: dataUrl,
+    });
+    state.session = state.session || { photos: [] };
+    state.session.photos = [...(state.session.photos || []), photo];
+    renderPhotos(state.session.photos);
+    $("photoStatus").textContent = photo.ocr_status;
+  } catch (err) {
+    $("photoStatus").textContent = `Upload failed: ${err.message}`;
   }
 }
 
-async function selectSpeakerType(speakerType) {
+function renderPhotos(photos) {
+  const grid = $("photoGallery");
+  grid.innerHTML = "";
+  photos.forEach((p) => {
+    const card = document.createElement("div");
+    card.className = "photo-card";
+    const img = document.createElement("img");
+    img.src = `/api/setup/photo/${encodeURIComponent(p.id)}`;
+    img.alt = p.filename;
+
+    const meta = document.createElement("div");
+    meta.className = "photo-meta";
+    const tag = document.createElement("span");
+    tag.className = "photo-tag";
+    tag.textContent = p.tag;
+
+    const name = document.createElement("strong");
+    name.textContent = p.filename;
+
+    const dims = document.createElement("div");
+    dims.className = "muted-small";
+    dims.textContent = `${p.width && p.height ? `${p.width}×${p.height} · ` : ""}${Math.round(p.size_bytes / 1024)} KB`;
+
+    const ocr = document.createElement("div");
+    ocr.className = "muted-small";
+    const found = [...(p.detected_brands || []), ...(p.detected_controls || [])];
+    ocr.textContent = found.length ? `Spotted: ${found.join(", ")}` : p.ocr_status;
+
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn-ghost btn-sm";
+    del.textContent = "Remove";
+    del.addEventListener("click", async () => {
+      await fetch(`/api/setup/photo/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+      state.session.photos = state.session.photos.filter((x) => x.id !== p.id);
+      renderPhotos(state.session.photos);
+    });
+
+    meta.append(tag, name, dims, ocr, del);
+    card.append(img, meta);
+    grid.appendChild(card);
+  });
+}
+
+async function saveSetup(includeDims = false) {
+  const spkType = document.querySelector(".spk-chip.is-active")?.dataset.spk ?? "bookshelf";
+  const body = {
+    speaker_type: spkType,
+    gear_notes: $("gearNotesInput").value.trim(),
+    current_dials: {
+      has_tone_controls: $("hasToneControls").checked,
+      bass_db: parseFloat($("currBassDb").value || "0"),
+      treble_db: parseFloat($("currTrebleDb").value || "0"),
+      sub_gain_db: spkType === "subwoofer" ? parseFloat($("currSubGainDb").value || "0") : null,
+      sub_crossover_hz: spkType === "subwoofer" ? parseFloat($("currSubXoverHz").value || "80") : null,
+    },
+  };
+  if (includeDims) {
+    body.lx = parseFloat($("roomLx").value || "4.8");
+    body.ly = parseFloat($("roomLy").value || "6.0");
+    body.lz = parseFloat($("roomLz").value || "2.7");
+    body.speaker = [parseFloat($("spkX").value || "1.15"), parseFloat($("spkY").value || "1.14"), 1.05];
+    body.mic = [parseFloat($("micX").value || "3.22"), parseFloat($("micY").value || "2.04"), 1.05];
+    body.geometry_measured = true;
+  }
   try {
-    const room = await postJson("/api/room", { speaker_type: speakerType });
-    applyRoomProfileUI(room);
-    if ($("browserMicNote")) {
-      const labels = {
-        laptop: "Laptop speakers selected — deep bass below 260 Hz is protected.",
-        bookshelf: "Bookshelf / Hi-Fi selected — subwoofer tips hidden.",
-        floorstanding: "Floorstanding selected — full bass range enabled.",
-        subwoofer: "Subwoofer system selected — sub blend tips enabled.",
-      };
-      $("browserMicNote").textContent = labels[speakerType] || "";
+    const sess = await postJson("/api/setup", body);
+    state.session = sess;
+    applyRoomUI(sess.room);
+    $("setupSaveFeedback").textContent = includeDims ? "Saved real room measurements." : "Setup saved.";
+  } catch (err) {
+    $("setupSaveFeedback").textContent = `Could not save: ${err.message}`;
+  }
+}
+
+async function handleImportFile(file) {
+  if (!file) return;
+  $("importSummary").textContent = "Reading file...";
+  try {
+    const content = await file.text();
+    const resp = await postJson("/api/setup/import", { filename: file.name, content });
+    $("importSummary").textContent = resp.message;
+    if (resp.imported_run) {
+      await refreshRuns();
+      applyScan(resp.imported_run.scan);
     }
   } catch (err) {
-    console.warn("Speaker type update failed", err);
+    $("importSummary").textContent = `Import failed: ${err.message}`;
   }
 }
 
-async function saveCustomRoomDims() {
+// ---------------------------------------------------------------------------
+// Step 2: Repeatable Deterministic Sweeps (Phone Mic ESS & Laptop Mic ESS)
+// ---------------------------------------------------------------------------
+async function refreshRuns() {
   try {
-    const lx = parseFloat($("roomLx").value || "4.8");
-    const ly = parseFloat($("roomLy").value || "6.0");
-    const lz = parseFloat($("roomLz").value || "2.7");
-    const spkX = parseFloat($("spkX") ? $("spkX").value : "1.15");
-    const spkY = parseFloat($("spkY") ? $("spkY").value : "1.14");
-    const micX = parseFloat($("micX") ? $("micX").value : "3.22");
-    const micY = parseFloat($("micY") ? $("micY").value : "2.04");
-    const room = await postJson("/api/room", {
-      preset_name: "custom",
-      lx,
-      ly,
-      lz,
-      speaker: [spkX, spkY, 1.05],
-      mic: [micX, micY, 1.05],
-      geometry_measured: true,
+    const res = await fetch("/api/runs");
+    if (!res.ok) return;
+    const data = await res.json();
+    state.runs = data.runs || [];
+    state.activeRunId = data.active_run_id || null;
+    renderRunsList();
+  } catch (_) {}
+}
+
+function renderRunsList() {
+  const list = $("runsList");
+  $("runCountBadge").textContent = `${state.runs.length} ${state.runs.length === 1 ? "run" : "runs"}`;
+  if (!state.runs.length) {
+    list.innerHTML = `<div class="empty-state">No real measurements saved yet. Run your first sweep on the left.</div>`;
+    return;
+  }
+  list.innerHTML = "";
+  [...state.runs].reverse().forEach((run) => {
+    const row = document.createElement("div");
+    row.className = `run-row ${run.id === state.activeRunId ? "is-active" : ""}`;
+    const main = document.createElement("div");
+    main.className = "run-row-main";
+    const title = document.createElement("strong");
+    title.textContent = run.label;
+    const m = run.metrics || {};
+    const meta = document.createElement("div");
+    meta.className = "run-row-meta";
+    const parts = [`Err ±${(m.rms_error_before_db ?? 0).toFixed(1)} dB`];
+    if (m.snr_db != null) parts.push(`SNR ${m.snr_db.toFixed(1)} dB`);
+    if (m.rms_error_verified_db != null) parts.push(`Verified ±${m.rms_error_verified_db.toFixed(1)} dB`);
+    meta.textContent = parts.join(" · ");
+    main.append(title, meta);
+
+    if (m.repeatability_rms_db != null) {
+      const badge = document.createElement("span");
+      const cls = m.repeatability_rms_db <= 2.0 ? "rep-good" : m.repeatability_rms_db <= 4.0 ? "rep-warn" : "rep-bad";
+      badge.className = `rep-badge ${cls}`;
+      badge.textContent = `Repeat ±${m.repeatability_rms_db.toFixed(1)} dB`;
+      main.appendChild(badge);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "btn-row";
+    const del = document.createElement("button");
+    del.type = "button";
+    del.className = "btn-ghost btn-sm";
+    del.textContent = "×";
+    del.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await fetch(`/api/runs/${encodeURIComponent(run.id)}`, { method: "DELETE" });
+      await refreshRuns();
     });
-    applyRoomProfileUI(room);
-    scheduleHeatmapRefresh();
-  } catch (_) {
-    scheduleHeatmapRefresh();
+    actions.appendChild(del);
+
+    row.addEventListener("click", async () => {
+      const selected = await postJson(`/api/runs/${encodeURIComponent(run.id)}/select`, {});
+      state.activeRunId = selected.id;
+      applyScan(selected.scan);
+      renderRunsList();
+    });
+    row.append(main, actions);
+    list.appendChild(row);
+  });
+}
+
+async function runPhoneSweep(isVerification = false) {
+  const note = $("measureNote");
+  const btn = $("btnBrowserMic");
+  const meterFill = $("micLevelFill");
+  const meterLabel = $("micLevelLabel");
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    note.textContent = "Browser mic access requires localhost or HTTPS.";
+    return;
+  }
+  btn.disabled = true;
+  $("captureStatus").textContent = "Requesting mic...";
+  note.textContent = isVerification ? "Running verification sweep with filter ON..." : "Hold phone still at ear height...";
+
+  let sr = 48000;
+  let merged = null;
+  let voiceDspDisabled = false;
+  let probeStarted = false;
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
+    });
+    const settings = stream.getAudioTracks()[0]?.getSettings?.() || {};
+    voiceDspDisabled =
+      settings.echoCancellation === false ||
+      settings.noiseSuppression === false ||
+      settings.autoGainControl === false;
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    if (ctx.state === "suspended") await ctx.resume();
+    sr = ctx.sampleRate;
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+
+    const chunks = [];
+    let total = 0;
+    const silenceSamples = Math.round(sr * 1.0);
+    const targetSamples = Math.round(sr * 4.8);
+    let triggeredProbe = false;
+
+    $("captureStatus").textContent = "1 s silence check...";
+    note.textContent = "Stay quiet for 1 second while we measure background noise...";
+
+    await new Promise((resolve) => {
+      proc.onaudioprocess = (ev) => {
+        const ch = ev.inputBuffer.getChannelData(0);
+        chunks.push(new Float32Array(ch));
+        total += ch.length;
+
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < ch.length; i++) {
+          const a = Math.abs(ch[i]);
+          if (a > peak) peak = a;
+          sumSq += ch[i] * ch[i];
+        }
+        const rmsDb = 20 * Math.log10(Math.max(Math.sqrt(sumSq / ch.length), 1e-5));
+        const pctMeter = Math.max(2, Math.min(100, Math.round(((rmsDb + 60) / 58) * 100)));
+        meterFill.style.width = `${pctMeter}%`;
+        meterFill.classList.toggle("is-quiet", rmsDb < -48);
+        meterFill.classList.toggle("is-hot", peak > 0.92);
+        meterLabel.textContent = peak > 0.92 ? "Too loud" : rmsDb < -48 ? "Quiet" : "Good";
+
+        if (!triggeredProbe && total >= silenceSamples) {
+          triggeredProbe = true;
+          $("captureStatus").textContent = "Playing sweep...";
+          note.textContent = "Hold steady — playing deterministic tone sweep from laptop...";
+          postJson("/api/live/probe/start", {
+            kind: "ess",
+            keep_filter_active: Boolean(isVerification),
+          })
+            .then(() => { probeStarted = true; })
+            .catch(() => {});
+        }
+
+        const pct = Math.min(100, Math.round((total / targetSamples) * 100));
+        $("capturePct").textContent = `${pct}%`;
+        $("captureRingArc").style.strokeDashoffset = (RING_CIRC * (1 - pct / 100)).toFixed(2);
+        if (total >= targetSamples) resolve();
+      };
+      src.connect(proc);
+      proc.connect(silentGain);
+      silentGain.connect(ctx.destination);
+    });
+
+    proc.disconnect();
+    silentGain.disconnect();
+    src.disconnect();
+    stream.getTracks().forEach((t) => t.stop());
+    await ctx.close();
+
+    merged = new Float32Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      merged.set(c, off);
+      off += c.length;
+    }
+  } catch (err) {
+    note.textContent = `Mic error: ${err?.name || err?.message || "check permissions"}`;
+    btn.disabled = false;
+    return;
+  } finally {
+    if (probeStarted) postJson("/api/live/probe/stop", {}).catch(() => {});
+  }
+
+  try {
+    note.textContent = "Analyzing deterministic sweep...";
+    const compact = new Array(merged.length);
+    for (let i = 0; i < merged.length; i++) compact[i] = Math.round(merged[i] * 1e5) / 1e5;
+    const resp = await postJson("/api/live/analyze-pcm", {
+      sample_rate: sr,
+      mode: "ess",
+      silence_s: 1.0,
+      pcm_mic: compact,
+      voice_dsp_disabled: voiceDspDisabled,
+      is_verification: Boolean(isVerification),
+    });
+    applyScan(resp.scan);
+    await refreshRuns();
+    $("captureStatus").textContent = isVerification ? "Verified live!" : "Sweep saved!";
+    note.textContent = resp.warnings.length ? resp.warnings[0] : "Saved real sweep. Run a second sweep to check repeatability.";
+    if (isVerification) $("verifyNote").textContent = "Verification sweep complete — real before/after updated above.";
+  } catch (err) {
+    note.textContent = `Analysis failed: ${err.message}`;
+  } finally {
+    meterFill.style.width = "0%";
+    meterLabel.textContent = "Done";
+    btn.disabled = false;
   }
 }
 
-async function runQuickScanSilently() {
+async function runLaptopSweep(keepFilterActive = false) {
+  const btn = $("btnLaptopSweep");
+  const note = $("measureNote");
+  btn.disabled = true;
+  $("captureStatus").textContent = keepFilterActive ? "Verifying live..." : "Running sweep...";
+  note.textContent = "Measuring 0.8 s silence floor + 2.5 s deterministic sweep on laptop...";
   try {
-    const injectBark = $("toggleDogBark").checked;
-    const injectRattle = $("proInjectRattle").checked;
-    const driftPpm = parseFloat($("proDriftPpm").value || "47");
-    const data = await postJson("/api/virtual/scan", {
-      inject_bark: injectBark,
-      drift_ppm: driftPpm,
-      inject_rattle: injectRattle,
-    });
-    applyScanData(data);
+    const resp = await postJson("/api/live/capture-sweep", { keep_filter_active: Boolean(keepFilterActive) });
+    applyScan(resp.scan);
+    await refreshRuns();
     $("capturePct").textContent = "100%";
     $("captureRingArc").style.strokeDashoffset = "0";
-    $("captureStatus").textContent = "Room ready to tune";
+    $("captureStatus").textContent = keepFilterActive ? "Verified live!" : "Sweep saved!";
+    note.textContent = resp.message;
+    if (keepFilterActive) $("verifyNote").textContent = resp.message;
   } catch (err) {
-    console.error("Initial scan failed", err);
+    note.textContent = `Laptop sweep failed: ${err.message}`;
+  } finally {
+    btn.disabled = false;
   }
 }
 
 // ---------------------------------------------------------------------------
-// Preference BO Taste Wizard
+// Step 3: Honest dB/Hz Findings, Target Sliders & Filter Table
 // ---------------------------------------------------------------------------
-function describeTasteShort(params) {
-  const bass = params.bass_db >= 4 ? "Deeper bass" : params.bass_db <= 1.5 ? "Lighter bass" : "Balanced bass";
-  const top = params.tilt_db_oct <= -1.0 ? "soft highs" : params.tilt_db_oct >= -0.45 ? "bright highs" : "smooth highs";
-  return `${bass} · ${top}`;
-}
-
-async function fetchNextPreference(outcome = null) {
-  if (outcome && state.currentPair) {
-    state.preferenceChoices.push({
-      a: state.currentPair.a,
-      b: state.currentPair.b,
-      outcome,
-    });
-  }
-  try {
-    const resp = await postJson("/api/preference/next", {
-      choices: state.preferenceChoices,
-    });
-    state.currentPair = resp.pair;
-    $("tasteFlavorLabel").textContent = resp.flavor_label;
-    $("tasteFlavorDesc").textContent = resp.flavor_description;
-    $("tasteStepBadge").textContent = `${resp.n_choices} ${resp.n_choices === 1 ? "pick" : "picks"}`;
-    $("tasteAMeta").textContent = describeTasteShort(resp.pair.a);
-    $("tasteBMeta").textContent = describeTasteShort(resp.pair.b);
-    if (resp.updated_scan) {
-      applyScanData(resp.updated_scan);
-      if (outcome) {
-        $("browserMicNote").textContent = "Updated your sound profile to match your taste!";
-        state.hasCompared = true;
-        if (state.hasMeasured && !state.pwLiveActive) setJourneyStep(2);
-      }
-    }
-  } catch (err) {
-    console.error("Preference next failed", err);
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Guided Tune: 24x24 Bass Modal Heatmap
-// ---------------------------------------------------------------------------
-function dbToHeatmapColor(t) {
-  // Smooth acoustic inferno-teal ramp in [0, 1]
-  const stops = [
-    [0.0, [20, 32, 82]],
-    [0.33, [15, 118, 110]],
-    [0.65, [245, 166, 35]],
-    [1.0, [239, 68, 68]],
-  ];
-  const x = Math.max(0, Math.min(1, t));
-  let i = 0;
-  while (i < stops.length - 2 && x > stops[i + 1][0]) i++;
-  const [t0, c0] = stops[i];
-  const [t1, c1] = stops[i + 1];
-  const u = (x - t0) / (t1 - t0);
-  const r = Math.round(c0[0] + (c1[0] - c0[0]) * u);
-  const g = Math.round(c0[1] + (c1[1] - c0[1]) * u);
-  const b = Math.round(c0[2] + (c1[2] - c0[2]) * u);
-  return `rgb(${r},${g},${b})`;
-}
-
-let heatmapTimer = null;
-function scheduleHeatmapRefresh() {
-  clearTimeout(heatmapTimer);
-  heatmapTimer = setTimeout(refreshModalHeatmap, 45);
-}
-
-async function refreshModalHeatmap() {
-  const freqHz = parseFloat($("modalFreqSlider").value);
-  const lx = parseFloat($("roomLx").value || "4.8");
-  const ly = parseFloat($("roomLy").value || "6.0");
-  const lz = parseFloat($("roomLz").value || "2.7");
-  $("modalFreqReadout").textContent = Math.round(freqHz);
-
-  try {
-    const data = await postJson("/api/modal-heatmap", {
-      freq_hz: freqHz,
-      lx,
-      ly,
-      lz,
-      spk_x: state.scan ? state.scan.room.speaker[0] : 1.14,
-      spk_y: state.scan ? state.scan.room.speaker[1] : 1.15,
-    });
-    drawModalHeatmap(data);
-  } catch (err) {
-    console.error("Heatmap error", err);
-  }
-}
-
-function drawModalHeatmap(data) {
-  if (!state.dollhouse && $("dollhouse3dCanvas")) {
-    state.dollhouse = new RoomDollhouse3D($("dollhouse3dCanvas"));
-  }
-  if (state.dollhouse) {
-    state.dollhouse.setState({
-      heatmap: data,
-      micPos: state.scan ? state.scan.room.mic : [data.lx * 0.67, data.ly * 0.34, 1.05],
-      ghostSpeaker: state.ghostSpeaker,
-      reflections: state.scan ? state.scan.early_reflections : [],
-    });
-  }
-  const canvas = $("modalHeatmapCanvas");
-  const ctx = canvas.getContext("2d");
-  const W = canvas.width;
-  const H = canvas.height;
-  ctx.clearRect(0, 0, W, H);
-
-  const ny = data.ny;
-  const nx = data.nx;
-  const cellW = W / nx;
-  const cellH = H / ny;
-  const span = Math.max(1e-6, data.max_db - data.min_db);
-
-  for (let iy = 0; iy < ny; iy++) {
-    for (let ix = 0; ix < nx; ix++) {
-      const val = data.grid[iy][ix];
-      const norm = (val - data.min_db) / span;
-      ctx.fillStyle = dbToHeatmapColor(norm);
-      ctx.fillRect(ix * cellW, iy * cellH, cellW + 0.8, cellH + 0.8);
-    }
-  }
-
-  // Subtle room border + grid
-  ctx.strokeStyle = "rgba(255,255,255,0.14)";
-  ctx.lineWidth = 1;
-  for (let i = 1; i < 4; i++) {
-    ctx.beginPath();
-    ctx.moveTo((W * i) / 4, 0);
-    ctx.lineTo((W * i) / 4, H);
-    ctx.stroke();
-    ctx.beginPath();
-    ctx.moveTo(0, (H * i) / 4);
-    ctx.lineTo(W, (H * i) / 4);
-    ctx.stroke();
-  }
-
-  // Speaker icon
-  const sx = (data.spk_x / data.lx) * W;
-  const sy = (data.spk_y / data.ly) * H;
-  ctx.fillStyle = "#0b0e13";
-  ctx.strokeStyle = "#f5a623";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(sx, sy, 13, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-  ctx.fillStyle = "#f5a623";
-  ctx.font = "bold 12px sans-serif";
-  ctx.textAlign = "center";
-  ctx.textBaseline = "middle";
-  ctx.fillText("S", sx, sy);
-
-  // Listening seat icon
-  const micX = state.scan ? state.scan.room.mic[0] : data.lx * 0.67;
-  const micY = state.scan ? state.scan.room.mic[1] : data.ly * 0.34;
-  const mx = (micX / data.lx) * W;
-  const my = (micY / data.ly) * H;
-  ctx.fillStyle = "#0b0e13";
-  ctx.strokeStyle = "#2dd4bf";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(mx, my, 15, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-  ctx.fillStyle = "#2dd4bf";
-  ctx.fillText("👂", mx, my + 1);
-
-  // Corner labels
-  ctx.fillStyle = "rgba(255,255,255,0.85)";
-  ctx.font = "11px monospace";
-  ctx.textAlign = "left";
-  ctx.fillText(`${data.lx.toFixed(1)}m × ${data.ly.toFixed(1)}m · f_S = ${data.schroeder_hz.toFixed(0)} Hz`, 12, 18);
-
-  // Nearest modes pills
-  const list = $("nearestModesList");
-  list.innerHTML = data.nearest_modes
-    .map(
-      (m) => `<span class="mode-chip">(${m.nx},${m.ny},${m.nz}) ${m.freq_hz.toFixed(1)} Hz</span>`
-    )
-    .join("");
-}
-
-// ---------------------------------------------------------------------------
-// Guided Tune: 4-Move Placement Coach
-// ---------------------------------------------------------------------------
-async function proposePlacementMove() {
-  const btn = $("btnPlacementStep");
-  btn.disabled = true;
-  try {
-    const resp = await postJson("/api/placement/step", {
-      history: state.placementHistory,
-      lx: parseFloat($("roomLx").value || "4.8"),
-      ly: parseFloat($("roomLy").value || "6.0"),
-      lz: parseFloat($("roomLz").value || "2.7"),
-      preset: "hybrid",
-    });
-
-    state.placementHistory.push({ x: resp.next_x, y: resp.next_y, cost: resp.predicted_cost });
-    $("placementStepNum").textContent = `Step ${Math.min(resp.step_number, 4)} / 4`;
-    $("placementDirection").textContent = resp.direction_label;
-    $("placementCoord").textContent = `Target: (${resp.next_x.toFixed(2)} m, ${resp.next_y.toFixed(2)} m)`;
-    $("placementDetail").textContent = `${resp.move_instruction} EI: ${resp.expected_improvement.toFixed(2)}`;
-    updateMagicArrow(resp.delta_x_cm, resp.delta_y_cm);
-    state.ghostSpeaker = { x: resp.next_x, y: resp.next_y };
-    if (state.dollhouse) {
-      state.dollhouse.setState({ ghostSpeaker: state.ghostSpeaker });
-    }
-
-    const ul = $("placementHistory");
-    const li = document.createElement("li");
-    li.textContent = `#${resp.step_number}: (${resp.next_x.toFixed(2)}m, ${resp.next_y.toFixed(2)}m) · Δ(${resp.delta_x_cm >= 0 ? "+" : ""}${resp.delta_x_cm.toFixed(0)}, ${resp.delta_y_cm >= 0 ? "+" : ""}${resp.delta_y_cm.toFixed(0)}) cm · J=${resp.predicted_cost.toFixed(2)}`;
-    ul.prepend(li);
-  } catch (err) {
-    console.error("Placement step error", err);
-  }
-  btn.disabled = false;
-}
-
-function resetPlacement() {
-  state.placementHistory = [];
-  $("placementStepNum").textContent = "Step 0 / 4";
-  $("placementDirection").textContent = "Ready to propose move #1";
-  $("placementCoord").textContent = "Current: (1.14 m, 1.15 m)";
-  $("placementDetail").textContent = "Expected improvement: —";
-  $("placementHistory").innerHTML = "";
-}
-
-// ---------------------------------------------------------------------------
-// Guided Tune: Pareto Preference Scrubber
-// ---------------------------------------------------------------------------
-async function fetchPareto() {
-  const btn = $("btnParetoCompute");
-  btn.disabled = true;
-  btn.textContent = "Solving...";
-  try {
-    const body = state.scan
-      ? {
-          freqs_hz: state.scan.freqs_hz,
-          mag_db: state.scan.mag_db,
-          target_db: state.scan.target_db,
-        }
-      : {};
-    const data = await postJson("/api/drc/pareto", body);
-    state.pareto = data;
-    const slider = $("paretoSlider");
-    slider.min = "0";
-    slider.max = String(data.points.length - 1);
-    slider.value = String(data.knee_index);
-    renderParetoPoint(data.knee_index);
-  } catch (err) {
-    console.error("Pareto failed", err);
-  }
-  btn.disabled = false;
-  btn.textContent = "Recompute";
-}
-
-function renderParetoPoint(idx) {
-  if (!state.pareto || !state.pareto.points.length) return;
-  const pt = state.pareto.points[Math.max(0, Math.min(state.pareto.points.length - 1, idx))];
-  const badge = $("paretoKneeBadge");
-  badge.textContent = pt.label;
-  badge.classList.toggle("is-knee", pt.is_knee);
-  $("paretoBoostReadout").textContent = `Boost cap: ${pt.max_boost_db.toFixed(1)} dB`;
-  $("paretoErr").textContent = pt.minimax_err.toFixed(3);
-  $("paretoHeadroom").textContent = `${pt.headroom_loss_db.toFixed(2)} dB`;
-  $("paretoPreRing").textContent = `${pt.max_pre_ring_db.toFixed(1)} dB`;
-  $("paretoPunch").textContent = `${pt.transient_crest_delta_db >= 0 ? "+" : ""}${pt.transient_crest_delta_db.toFixed(2)} dB`;
-
-  $("paretoDots").innerHTML = state.pareto.points
-    .map(
-      (p) => `<div class="pareto-dot ${p.is_knee ? "is-knee" : ""} ${p.index === pt.index ? "is-selected" : ""}"></div>`
-    )
-    .join("");
-}
-
-// ---------------------------------------------------------------------------
-// Guided Tune: DIY Room Treatment Generator
-// ---------------------------------------------------------------------------
-async function fetchTreatmentPlan() {
-  const freqHz = parseFloat($("treatFreq").value || "68");
-  const thicknessCm = parseFloat($("treatThickness").value || "10");
-  const prime = parseInt($("treatPrime").value || "7", 10);
-  try {
-    const plan = await postJson("/api/treatment/plan", {
-      freq_hz: freqHz,
-      thickness_cm: thicknessCm,
-      prime,
-    });
-    state.treatmentPlan = plan;
-    $("mikiStat").textContent = `α @ ${plan.freq_hz.toFixed(0)} Hz = ${plan.miki_alpha_at_target.toFixed(2)}`;
-    $("helmholtzKv").innerHTML =
-      `Slot: ${plan.helmholtz_slat.slot_width_mm} mm<br>` +
-      `Slat: ${plan.helmholtz_slat.slat_width_mm} mm<br>` +
-      `Cavity: ${plan.helmholtz_slat.cavity_depth_cm} cm<br>` +
-      `Tuned: ${plan.helmholtz_slat.tuned_hz} Hz`;
-    $("mlvKv").innerHTML =
-      `Mass: ${plan.mlv_membrane.mass_kg_m2} kg/m²<br>` +
-      `Cavity: ${plan.mlv_membrane.cavity_depth_cm} cm<br>` +
-      `Tuned: ${plan.mlv_membrane.tuned_hz} Hz`;
-    const q = plan.qrd;
-    const cm = plan.coiled_metamaterial;
-    $("qrdKv").innerHTML =
-      `QRD N=${q.prime_n} (${Math.round(q.f_low_hz)}–${Math.round(q.f_high_hz)} Hz)<br>` +
-      `Max depth: ${(q.max_depth_m * 100).toFixed(1)} cm<br>` +
-      `Coiled L: ${(cm.effective_length_m * 100).toFixed(0)} cm<br>` +
-      `Tile depth: ${(cm.outer_thickness_m * 100).toFixed(1)} cm`;
-    drawMikiCurve(plan.miki_freqs_hz, plan.miki_alpha);
-  } catch (err) {
-    console.error("Treatment plan failed", err);
-  }
-}
-
-function drawMikiCurve(freqs, alphas) {
-  const canvas = $("mikiCanvas");
-  const ctx = canvas.getContext("2d");
-  const W = canvas.width;
-  const H = canvas.height;
-  ctx.clearRect(0, 0, W, H);
-  const pad = 16;
-  const logMin = Math.log10(freqs[0]);
-  const logMax = Math.log10(freqs[freqs.length - 1]);
-
-  ctx.strokeStyle = "rgba(255,255,255,0.08)";
-  ctx.lineWidth = 1;
-  [0.25, 0.5, 0.75, 1.0].forEach((yVal) => {
-    const y = H - pad - yVal * (H - 2 * pad);
-    ctx.beginPath();
-    ctx.moveTo(pad, y);
-    ctx.lineTo(W - pad, y);
-    ctx.stroke();
-  });
-
-  ctx.strokeStyle = "#2dd4bf";
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  freqs.forEach((f, i) => {
-    const x = pad + ((Math.log10(f) - logMin) / (logMax - logMin)) * (W - 2 * pad);
-    const y = H - pad - Math.max(0, Math.min(1, alphas[i])) * (H - 2 * pad);
-    if (i === 0) ctx.moveTo(x, y);
-    else ctx.lineTo(x, y);
-  });
-  ctx.stroke();
-}
-
-// ---------------------------------------------------------------------------
-// Pro Lab: Frequency Response Canvas + Telemetry + Exports
-// ---------------------------------------------------------------------------
-function renderProLab(data) {
-  $("proDriftOut").textContent =
-    data.drift_ppm != null ? `${data.drift_ppm.toFixed(2)} ppm` : "Not measured (needs sweep)";
-  $("proKnowledgeOut").textContent =
-    data.room_knowledge_pct != null ? `${data.room_knowledge_pct.toFixed(1)}%` : "Not measured";
-  $("proBarkOut").textContent = `${data.bark_quarantined_frames} / ${data.total_frames}`;
-  $("proPreampOut").textContent = `${data.preamp_db.toFixed(1)} dB (${data.headroom_loss_db.toFixed(1)})`;
-  $("proSchroederOut").textContent =
-    data.is_simulated || (state.room && state.room.geometry_measured)
-      ? `${data.room.schroeder_hz.toFixed(0)} Hz (model)`
-      : "Needs real room dims";
-  $("proGradeClarityOut").textContent =
-    data.grade != null
-      ? `${data.grade.c50_db.toFixed(1)} / ${data.grade.c80_db.toFixed(1)} dB`
-      : "Not measured (needs sweep)";
-
-  const rattleBox = $("proRattleBox");
-  if (data.bsr_rattle == null) {
-    rattleBox.classList.add("is-clean");
-    $("proRattleTitle").textContent = "BSR Rattle Check: Not measured yet";
-    $("proRattleBody").textContent = "Run a Laptop Mic Sweep to test for speaker or room rattles.";
+function updateProvenance(scan) {
+  const el = $("provenanceBanner");
+  el.classList.remove("is-empty", "is-measured", "is-verified", "is-simulated");
+  if (!scan) {
+    el.classList.add("is-empty");
+    el.textContent = "Not measured yet — start with Step 1 (optional photo & speakers), then run a sweep in Step 2.";
+  } else if (scan.verified_mag_db) {
+    el.classList.add("is-verified");
+    const m = scan.metrics || {};
+    el.textContent = `✅ VERIFIED LIVE · Error ±${(m.rms_error_before_db ?? 0).toFixed(1)} dB → ±${(m.rms_error_verified_db ?? 0).toFixed(1)} dB (measured with filter ON)`;
+  } else if (scan.is_simulated || scan.data_source === "simulated_demo") {
+    el.classList.add("is-simulated");
+    el.textContent = "⚠️ SIMULATED DEMO DATA — Virtual testbench room (not your real room).";
+  } else if (scan.data_source === "imported_rew") {
+    el.classList.add("is-measured");
+    el.textContent = "✅ IMPORTED MEASUREMENT — REW frequency response loaded from your file.";
+  } else if (scan.data_source === "measured_laptop_sweep") {
+    el.classList.add("is-measured");
+    el.textContent = "✅ MEASURED LIVE · Deterministic Laptop Sweep.";
+  } else if (scan.data_source === "measured_phone_sweep") {
+    el.classList.add("is-measured");
+    el.textContent = "✅ MEASURED LIVE · Deterministic Phone Sweep.";
   } else {
-    rattleBox.classList.toggle("is-clean", !data.bsr_rattle.detected);
-    $("proRattleTitle").textContent = data.bsr_rattle.detected
-      ? `BSR Alert: ${data.bsr_rattle.source_type || "Detected"}`
-      : "BSR Rattle Check: Clean";
-    $("proRattleBody").textContent = data.bsr_rattle.explanation;
+    el.classList.add("is-measured");
+    el.textContent = "✅ MEASURED LIVE · Phone Mic capture.";
   }
+}
 
-  $("sbirTableBody").innerHTML = data.sbir_notches.length
-    ? data.sbir_notches
-        .map(
-          (n) =>
-            `<tr><td>${n.wall}</td><td>${n.path_diff_m.toFixed(2)}</td><td>${n.delay_ms.toFixed(2)}</td><td>${
-              isFinite(n.f_null_hz) ? n.f_null_hz.toFixed(0) : "—"
-            }</td></tr>`
-        )
-        .join("")
-    : `<tr><td colspan="4">Not measured — enter real room &amp; speaker distances in Guided Tune.</td></tr>`;
+function applyScan(scan) {
+  state.scan = scan;
+  updateProvenance(scan);
+  $("btnVerifyAfter").disabled = Boolean(!scan || scan.is_simulated);
 
-  $("reflectionsTableBody").innerHTML = data.early_reflections.length
-    ? data.early_reflections
-        .map(
-          (r) =>
-            `<tr><td>${r.wall || "multi"}</td><td>${r.order}</td><td>${r.delay_ms.toFixed(2)}</td><td>${r.level_db_rel.toFixed(1)}</td></tr>`
-        )
-        .join("")
-    : `<tr><td colspan="4">Not measured — enter real room &amp; speaker distances in Guided Tune.</td></tr>`;
+  const m = scan.metrics || {};
+  $("metricRmsErr").textContent =
+    m.rms_error_before_db != null
+      ? `±${m.rms_error_before_db.toFixed(1)} → ±${m.rms_error_predicted_db.toFixed(1)} dB`
+      : "—";
+  $("metricRmsSub").textContent =
+    m.rms_error_verified_db != null
+      ? `Verified live: ±${m.rms_error_verified_db.toFixed(1)} dB`
+      : "Predicted after filter";
 
-  drawFrPlot(data);
+  $("metricPeakDip").textContent =
+    m.worst_peak_db != null ? `${m.worst_peak_db >= 0 ? "+" : ""}${m.worst_peak_db.toFixed(1)} / ${m.worst_dip_db.toFixed(1)} dB` : "—";
+  $("metricPeakDipSub").textContent =
+    m.worst_peak_hz != null ? `Peak @ ${Math.round(m.worst_peak_hz)} Hz · Dip @ ${Math.round(m.worst_dip_hz)} Hz` : "—";
+
+  const snrStr = m.snr_db != null ? `SNR ${m.snr_db.toFixed(1)} dB` : "SNR —";
+  const repStr = m.repeatability_rms_db != null ? `±${m.repeatability_rms_db.toFixed(1)} dB` : "Run 2× to check";
+  $("metricSnrRep").textContent = `${snrStr} · ${repStr}`;
+  $("metricNoiseSub").textContent =
+    m.noise_floor_dbfs != null ? `Noise floor: ${m.noise_floor_dbfs.toFixed(1)} dBFS` : "Noise floor: —";
+
+  $("metricFilterCost").textContent = `${(scan.biquads || []).length} bands · ${scan.preamp_db.toFixed(1)} dB`;
+  $("metricRangeSub").textContent =
+    m.f_min_hz != null ? `Range: ${Math.round(m.f_min_hz)}–${Math.round(m.f_max_hz)} Hz` : "—";
+
+  // Verify proof box
+  $("proofBeforeDb").textContent = m.rms_error_before_db != null ? `±${m.rms_error_before_db.toFixed(1)} dB` : "—";
+  $("proofPredDb").textContent = m.rms_error_predicted_db != null ? `±${m.rms_error_predicted_db.toFixed(1)} dB` : "—";
+  $("proofVerifiedDb").textContent = m.rms_error_verified_db != null ? `±${m.rms_error_verified_db.toFixed(1)} dB` : "Run verify sweep";
+
+  // Filter table
+  const tbody = $("filterTableBody");
+  tbody.innerHTML = (scan.biquads || [])
+    .map(
+      (b, i) =>
+        `<tr><td>${i + 1}</td><td>${Math.round(b.freq_hz)}</td><td>${b.gain_db >= 0 ? "+" : ""}${b.gain_db.toFixed(1)}</td><td>${b.q.toFixed(2)}</td><td>${b.kind}</td></tr>`
+    )
+    .join("") || `<tr><td colspan="5">No filter bands generated.</td></tr>`;
+
+  // Concrete recommendations (plus current -> recommended dial delta when applicable)
+  const list = $("findingsChangesList");
+  list.innerHTML = "";
+  const dials = state.session?.current_dials;
+  const knobs = scan.magic?.analog_knobs;
+  const spkType = state.session?.room?.speaker_type || "bookshelf";
+  if (dials?.has_tone_controls && spkType !== "laptop" && knobs) {
+    const dc = document.createElement("div");
+    dc.className = "change-card";
+    dc.innerHTML = `<h4>Amp Tone Dials (Current → Recommended)</h4><p>Bass: ${dials.bass_db >= 0 ? "+" : ""}${dials.bass_db} → ${knobs.bass_notch_db >= 0 ? "+" : ""}${knobs.bass_notch_db} dB · Treble: ${dials.treble_db >= 0 ? "+" : ""}${dials.treble_db} → ${knobs.treble_notch_db >= 0 ? "+" : ""}${knobs.treble_notch_db} dB</p>`;
+    list.appendChild(dc);
+  }
+  (scan.action_plan?.actions || []).forEach((a) => {
+    const card = document.createElement("div");
+    card.className = "change-card";
+    const h = document.createElement("h4");
+    h.textContent = `${a.title} (${a.impact_label})`;
+    const p = document.createElement("p");
+    p.textContent = a.detail;
+    card.append(h, p);
+    list.appendChild(card);
+  });
+
+  drawFrPlot(scan);
 }
 
 function drawFrPlot(data) {
-  const canvas = $("frPlotCanvas");
+  const canvas = $("studioFrCanvas");
+  if (!canvas) return;
   const ctx = canvas.getContext("2d");
   const W = canvas.width;
   const H = canvas.height;
@@ -882,65 +608,34 @@ function drawFrPlot(data) {
     ctx.font = "15px sans-serif";
     ctx.textAlign = "center";
     ctx.textBaseline = "middle";
-    ctx.fillText("No real measurement yet — run Phone Mic or Laptop Sweep.", W / 2, H / 2);
+    ctx.fillText("No real measurement yet — run a sweep in Step 2.", W / 2, H / 2);
     return;
   }
 
-  const padL = 48;
-  const padR = 20;
-  const padT = 18;
-  const padB = 34;
-  const pw = W - padL - padR;
-  const ph = H - padT - padB;
-
-  const fMin = 20;
-  const fMax = 18000;
-  const logMin = Math.log10(fMin);
-  const logMax = Math.log10(fMax);
-  const dbMin = -20;
-  const dbMax = 16;
-
-  const fx = (f) => padL + ((Math.log10(Math.max(fMin, Math.min(fMax, f))) - logMin) / (logMax - logMin)) * pw;
+  const padL = 48, padR = 20, padT = 18, padB = 34;
+  const pw = W - padL - padR, ph = H - padT - padB;
+  const logMin = Math.log10(20), logMax = Math.log10(18000);
+  const dbMin = -20, dbMax = 16;
+  const fx = (f) => padL + ((Math.log10(Math.max(20, Math.min(18000, f))) - logMin) / (logMax - logMin)) * pw;
   const dy = (db) => padT + ((dbMax - Math.max(dbMin, Math.min(dbMax, db))) / (dbMax - dbMin)) * ph;
 
-  // Background grid
   ctx.strokeStyle = "rgba(255,255,255,0.07)";
   ctx.lineWidth = 1;
   ctx.font = "11px monospace";
   ctx.fillStyle = "rgba(154,164,178,0.85)";
   ctx.textAlign = "center";
-
   [20, 50, 100, 200, 500, 1000, 2000, 5000, 10000].forEach((f) => {
     const x = fx(f);
-    ctx.beginPath();
-    ctx.moveTo(x, padT);
-    ctx.lineTo(x, H - padB);
-    ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, padT); ctx.lineTo(x, H - padB); ctx.stroke();
     ctx.fillText(f >= 1000 ? `${f / 1000}k` : `${f}`, x, H - 12);
   });
-
   ctx.textAlign = "right";
   ctx.textBaseline = "middle";
   [-15, -10, -5, 0, 5, 10, 15].forEach((db) => {
     const y = dy(db);
-    ctx.beginPath();
-    ctx.moveTo(padL, y);
-    ctx.lineTo(W - padR, y);
-    ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
     ctx.fillText(`${db > 0 ? "+" : ""}${db}`, padL - 8, y);
   });
-
-  // NMP Null-Protected shading bands (only when actually measured/present)
-  if (Array.isArray(data.nmp_mask) && data.nmp_mask.length === data.freqs_hz.length) {
-    ctx.fillStyle = "rgba(248, 113, 113, 0.22)";
-    for (let i = 0; i < data.freqs_hz.length - 1; i++) {
-      if (data.nmp_mask[i] < 0.72) {
-        const x0 = fx(data.freqs_hz[i]);
-        const x1 = fx(data.freqs_hz[i + 1]);
-        ctx.fillRect(x0, padT, Math.max(2, x1 - x0), ph);
-      }
-    }
-  }
 
   const drawLine = (vals, color, width, dash = []) => {
     ctx.save();
@@ -949,10 +644,8 @@ function drawFrPlot(data) {
     ctx.setLineDash(dash);
     ctx.beginPath();
     data.freqs_hz.forEach((f, i) => {
-      const x = fx(f);
-      const y = dy(vals[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      const x = fx(f), y = dy(vals[i]);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
     });
     ctx.stroke();
     ctx.restore();
@@ -960,9 +653,53 @@ function drawFrPlot(data) {
 
   drawLine(data.mag_db, "#64748b", 2.0);
   drawLine(data.target_db, "#f5a623", 1.8, [6, 5]);
-  drawLine(data.corrected_db, "#2dd4bf", 2.4, [3, 3]);
+  drawLine(data.corrected_db, "#2dd4bf", 2.3, [3, 3]);
   if (Array.isArray(data.verified_mag_db) && data.verified_mag_db.length === data.freqs_hz.length) {
     drawLine(data.verified_mag_db, "#4ade80", 2.8);
+  }
+}
+
+async function applyTargetTune() {
+  const bass_db = parseFloat($("targetBassSlider").value);
+  const tilt_db_oct = parseFloat($("targetTiltSlider").value);
+  const resp = await postJson("/api/target/tune", { bass_db, tilt_db_oct });
+  if (resp.updated_scan) applyScan(resp.updated_scan);
+}
+
+// ---------------------------------------------------------------------------
+// Step 4: Live PipeWire Filter, Verify Pass & 8-Target Export
+// ---------------------------------------------------------------------------
+async function refreshPipeWireStatus() {
+  try {
+    const res = await fetch("/api/pipewire/status");
+    const st = await res.json();
+    state.pwLiveActive = Boolean(st.live_active);
+    $("pwStatusPill").textContent = st.live_active
+      ? `LIVE (${st.band_count} bands)`
+      : st.applied
+      ? `Saved (${st.band_count} bands)`
+      : "Off";
+  } catch (_) {}
+}
+
+async function applyPipeWire() {
+  const st = await postJson("/api/pipewire/apply", {});
+  $("pwApplyFeedback").textContent = st.message;
+  refreshPipeWireStatus();
+}
+
+async function bypassPipeWire() {
+  const st = await postJson("/api/pipewire/bypass", {});
+  $("pwApplyFeedback").textContent = st.message;
+  refreshPipeWireStatus();
+}
+
+async function runVerifyAfter() {
+  if (!state.scan || state.scan.is_simulated) return;
+  if (state.scan.data_source === "measured_laptop_sweep") {
+    await runLaptopSweep(true);
+  } else {
+    await runPhoneSweep(true);
   }
 }
 
@@ -981,125 +718,114 @@ async function loadExportPreview(format) {
 }
 
 // ---------------------------------------------------------------------------
-// Wire up events & boot
+// Quarantined 3D & Lab Sandbox
+// ---------------------------------------------------------------------------
+async function refreshModalHeatmap() {
+  const freqHz = parseFloat($("modalFreqSlider").value || "68");
+  $("modalFreqReadout").textContent = Math.round(freqHz);
+  const lx = parseFloat($("roomLx").value || "4.8");
+  const ly = parseFloat($("roomLy").value || "6.0");
+  const lz = parseFloat($("roomLz").value || "2.7");
+  try {
+    const data = await postJson("/api/modal-heatmap", { freq_hz: freqHz, lx, ly, lz });
+    if (!state.dollhouse && $("dollhouse3dCanvas")) {
+      state.dollhouse = new RoomDollhouse3D($("dollhouse3dCanvas"));
+    }
+    if (state.dollhouse) {
+      state.dollhouse.setState({ heatmap: data, ghostSpeaker: state.ghostSpeaker, reflections: [] });
+    }
+    const c = $("modalHeatmapCanvas");
+    const ctx = c.getContext("2d");
+    const cw = c.width / data.nx, ch = c.height / data.ny;
+    const span = Math.max(1e-6, data.max_db - data.min_db);
+    for (let y = 0; y < data.ny; y++) {
+      for (let x = 0; x < data.nx; x++) {
+        const t = Math.max(0, Math.min(1, (data.grid[y][x] - data.min_db) / span));
+        const r = Math.round(20 + 215 * t), g = Math.round(60 + 100 * (1 - Math.abs(t - 0.5) * 2)), b = Math.round(140 * (1 - t));
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        ctx.fillRect(x * cw, y * ch, cw + 0.8, ch + 0.8);
+      }
+    }
+    $("nearestModesList").innerHTML = (data.nearest_modes || [])
+      .map((m) => `<span class="mode-chip">(${m.nx},${m.ny},${m.nz}) ${m.freq_hz.toFixed(1)} Hz</span>`)
+      .join("");
+  } catch (_) {}
+}
+
+async function proposePlacementMove() {
+  const resp = await postJson("/api/placement/step", {
+    history: state.placementHistory,
+    lx: parseFloat($("roomLx").value || "4.8"),
+    ly: parseFloat($("roomLy").value || "6.0"),
+    lz: parseFloat($("roomLz").value || "2.7"),
+    preset: "hybrid",
+  });
+  state.placementHistory.push({ x: resp.next_x, y: resp.next_y, cost: resp.predicted_cost });
+  state.ghostSpeaker = { x: resp.next_x, y: resp.next_y };
+  $("placementStepNum").textContent = `Step ${Math.min(resp.step_number, 4)} / 4`;
+  $("placementDirection").textContent = resp.direction_label;
+  $("placementCoord").textContent = `Target: (${resp.next_x.toFixed(2)} m, ${resp.next_y.toFixed(2)} m)`;
+  $("placementDetail").textContent = resp.move_instruction;
+  refreshModalHeatmap();
+}
+
+async function fetchTreatmentPlan() {
+  const plan = await postJson("/api/treatment/plan", {
+    freq_hz: parseFloat($("treatFreq").value || "68"),
+    thickness_cm: parseFloat($("treatThickness").value || "10"),
+    prime: parseInt($("treatPrime").value || "7", 10),
+  });
+  state.treatmentPlan = plan;
+  $("mikiStat").textContent = `α @ ${plan.freq_hz.toFixed(0)} Hz = ${plan.miki_alpha_at_target.toFixed(2)}`;
+  $("helmholtzKv").innerHTML = `Slot: ${plan.helmholtz_slat.slot_width_mm} mm<br>Cavity: ${plan.helmholtz_slat.cavity_depth_cm} cm<br>Tuned: ${plan.helmholtz_slat.tuned_hz} Hz`;
+  $("mlvKv").innerHTML = `Mass: ${plan.mlv_membrane.mass_kg_m2} kg/m²<br>Cavity: ${plan.mlv_membrane.cavity_depth_cm} cm<br>Tuned: ${plan.mlv_membrane.tuned_hz} Hz`;
+  $("qrdKv").innerHTML = `QRD N=${plan.qrd.prime_n}<br>Depth: ${(plan.qrd.max_depth_m * 100).toFixed(1)} cm<br>Coiled: ${(plan.coiled_metamaterial.outer_thickness_m * 100).toFixed(1)} cm`;
+}
+
+// ---------------------------------------------------------------------------
+// Wire Up Events & Boot Clean
 // ---------------------------------------------------------------------------
 function initEvents() {
-  $("btnVelvetScan").addEventListener("click", runLiveVelvetScan);
-  $("btnCompareBefore").addEventListener("click", () => {
-    state.compareMode = "before";
-    $("btnCompareBefore").classList.add("is-active");
-    $("btnCompareAfter").classList.remove("is-active");
-    if ($("btnCompareVerified")) $("btnCompareVerified").classList.remove("is-active");
-    renderSoundScore();
-    if (state.audioEl && !state.audioEl.paused) playActiveStem();
+  document.querySelectorAll("[data-step]").forEach((el) => {
+    el.addEventListener("click", () => goToStep(el.dataset.step));
   });
-  $("btnCompareAfter").addEventListener("click", () => {
-    state.compareMode = "after";
-    $("btnCompareAfter").classList.add("is-active");
-    $("btnCompareBefore").classList.remove("is-active");
-    if ($("btnCompareVerified")) $("btnCompareVerified").classList.remove("is-active");
-    renderSoundScore();
-    if (state.audioEl && !state.audioEl.paused) playActiveStem();
+  document.querySelectorAll("[data-goto]").forEach((el) => {
+    el.addEventListener("click", () => goToStep(el.dataset.goto));
   });
-  if ($("btnCompareVerified")) {
-    $("btnCompareVerified").addEventListener("click", () => {
-      if (!state.scan || !state.scan.verified_score_after) return;
-      state.compareMode = "verified";
-      $("btnCompareVerified").classList.add("is-active");
-      $("btnCompareBefore").classList.remove("is-active");
-      $("btnCompareAfter").classList.remove("is-active");
-      renderSoundScore();
-    });
-  }
 
-  $("btnTasteA").addEventListener("click", () => fetchNextPreference("a"));
-  $("btnTasteTie").addEventListener("click", () => fetchNextPreference("tie"));
-  $("btnTasteB").addEventListener("click", () => fetchNextPreference("b"));
-  $("btnListenTasteA").addEventListener("click", () => playTasteVariant("taste_a"));
-  $("btnListenTasteB").addEventListener("click", () => playTasteVariant("taste_b"));
-
-  document.querySelectorAll("#stemPicker .chip-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.activeStem = btn.dataset.stem;
-      document.querySelectorAll("#stemPicker .chip-btn").forEach((b) => {
-        b.classList.toggle("is-active", b.dataset.stem === state.activeStem);
-      });
-      if (state.audioEl && !state.audioEl.paused) playActiveStem();
-    });
-  });
-  $("btnStemPlay").addEventListener("click", playActiveStem);
-  $("btnStemStop").addEventListener("click", stopStemAudio);
-
-  $("btnBrowserMic").addEventListener("click", () => recordBrowserMic(false));
-  if ($("btnLaptopSweep")) $("btnLaptopSweep").addEventListener("click", () => runLaptopSweep(false));
-  if ($("btnVerifyAfter")) $("btnVerifyAfter").addEventListener("click", runVerifyAfter);
-  $("btnMusicTune").addEventListener("click", runMusicTune);
-
+  $("photoInput").addEventListener("change", (e) => handlePhotoUpload(e.target.files?.[0]));
+  $("importInput").addEventListener("change", (e) => handleImportFile(e.target.files?.[0]));
+  $("hasToneControls").addEventListener("change", () => toggleDialVisibility());
   document.querySelectorAll(".spk-chip").forEach((btn) => {
-    btn.addEventListener("click", () => selectSpeakerType(btn.dataset.spk));
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".spk-chip").forEach((b) => b.classList.toggle("is-active", b === btn));
+      toggleDialVisibility(btn.dataset.spk);
+      saveSetup(false);
+    });
   });
-  if ($("btnSaveRealRoom")) {
-    $("btnSaveRealRoom").addEventListener("click", saveCustomRoomDims);
-  }
+  $("btnSaveSetup").addEventListener("click", () => saveSetup(false));
+  $("btnSaveRealRoom").addEventListener("click", () => saveSetup(true));
+
+  $("btnBrowserMic").addEventListener("click", () => runPhoneSweep(false));
+  $("btnLaptopSweep").addEventListener("click", () => runLaptopSweep(false));
+  $("btnVerifyAfter").addEventListener("click", runVerifyAfter);
+
+  $("targetBassSlider").addEventListener("input", (e) => {
+    $("targetBassVal").textContent = `${parseFloat(e.target.value) >= 0 ? "+" : ""}${parseFloat(e.target.value).toFixed(1)}`;
+  });
+  $("targetTiltSlider").addEventListener("input", (e) => {
+    $("targetTiltVal").textContent = `${parseFloat(e.target.value).toFixed(1)}`;
+  });
+  $("btnApplyTarget").addEventListener("click", applyTargetTune);
 
   $("btnPwApply").addEventListener("click", applyPipeWire);
   $("btnPwBypass").addEventListener("click", bypassPipeWire);
-  if ($("btnDollhouseReset")) {
-    $("btnDollhouseReset").addEventListener("click", () => {
-      if (state.dollhouse) state.dollhouse.resetView();
-    });
-  }
-
-  $("btnMagicDownload").addEventListener("click", async () => {
-    const fmt = $("magicExportSelect").value;
-    try {
-      const resp = await postJson("/api/export", { format: fmt });
-      downloadText(resp.filename, resp.content);
-      $("magicExportFeedback").textContent = `Downloaded ${resp.filename}`;
-    } catch (err) {
-      $("magicExportFeedback").textContent = "Could not download right now.";
-    }
-  });
-
-  $("modalFreqSlider").addEventListener("input", scheduleHeatmapRefresh);
-  ["roomLx", "roomLy", "roomLz"].forEach((id) => {
-    $(id).addEventListener("change", saveCustomRoomDims);
-  });
-
-  $("btnPlacementStep").addEventListener("click", proposePlacementMove);
-  $("btnPlacementReset").addEventListener("click", resetPlacement);
-
-  $("btnParetoCompute").addEventListener("click", fetchPareto);
-  $("paretoSlider").addEventListener("input", (e) => {
-    renderParetoPoint(parseInt(e.target.value, 10));
-  });
-
-  $("btnComputeTreatment").addEventListener("click", fetchTreatmentPlan);
-  $("btnDownloadStl").addEventListener("click", () => {
-    if (state.treatmentPlan) {
-      downloadText(`openschroeder_qrd_n${state.treatmentPlan.qrd.prime_n}.stl`, state.treatmentPlan.qrd_stl);
-    }
-  });
-  $("btnDownloadScad").addEventListener("click", () => {
-    if (state.treatmentPlan) {
-      downloadText(`openschroeder_qrd_n${state.treatmentPlan.qrd.prime_n}.scad`, state.treatmentPlan.qrd_openscad);
-    }
-  });
-  $("btnDownloadCoiled").addEventListener("click", () => {
-    if (state.treatmentPlan) {
-      downloadText(`openschroeder_coiled_${Math.round(state.treatmentPlan.freq_hz)}hz.scad`, state.treatmentPlan.coiled_openscad);
-    }
-  });
-
-  $("btnProRescan").addEventListener("click", runQuickScanSilently);
 
   document.querySelectorAll("#exportFormatTabs .chip-btn").forEach((btn) => {
     btn.addEventListener("click", () => loadExportPreview(btn.dataset.fmt));
   });
   $("btnExportDownload").addEventListener("click", () => {
-    if (state.activeExportArtifact) {
-      downloadText(state.activeExportArtifact.filename, state.activeExportArtifact.content);
-    }
+    if (state.activeExportArtifact) downloadText(state.activeExportArtifact.filename, state.activeExportArtifact.content);
   });
   $("btnExportCopy").addEventListener("click", async () => {
     if (state.activeExportArtifact && navigator.clipboard) {
@@ -1108,346 +834,24 @@ function initEvents() {
       setTimeout(() => ($("btnExportCopy").textContent = "Copy"), 1200);
     }
   });
-}
 
-// ---------------------------------------------------------------------------
-// Sprint 1: Musical Audition Player, Browser Mic, Music Tune & PipeWire Apply
-// ---------------------------------------------------------------------------
-function ensureAudioEl() {
-  if (!state.audioEl) {
-    state.audioEl = new Audio();
-    state.audioEl.loop = true;
-    state.audioEl.crossOrigin = "anonymous";
-  }
-  return state.audioEl;
-}
-
-function playActiveStem() {
-  const el = ensureAudioEl();
-  const variant = state.compareMode === "after" ? "after" : "before";
-  el.src = `/api/audio/stem/${encodeURIComponent(state.activeStem)}?variant=${variant}&t=${Date.now()}`;
-  $("stemStatus").textContent = variant === "after" ? "Playing After" : "Playing Before";
-  el.play().catch((err) => {
-    $("stemStatus").textContent = "Tap play to start audio";
-    console.warn("Audio play blocked:", err);
+  $("modalFreqSlider").addEventListener("input", refreshModalHeatmap);
+  $("btnDollhouseReset").addEventListener("click", () => state.dollhouse?.resetView());
+  $("btnPlacementStep").addEventListener("click", proposePlacementMove);
+  $("btnPlacementReset").addEventListener("click", () => { state.placementHistory = []; state.ghostSpeaker = null; $("placementStepNum").textContent = "Step 0 / 4"; });
+  $("btnComputeTreatment").addEventListener("click", fetchTreatmentPlan);
+  $("btnDownloadStl").addEventListener("click", () => state.treatmentPlan && downloadText("qrd.stl", state.treatmentPlan.qrd_stl));
+  $("btnDownloadScad").addEventListener("click", () => state.treatmentPlan && downloadText("qrd.scad", state.treatmentPlan.qrd_openscad));
+  $("btnDownloadCoiled").addEventListener("click", () => state.treatmentPlan && downloadText("coiled.scad", state.treatmentPlan.coiled_openscad));
+  $("btnRunSandboxDemo").addEventListener("click", async () => {
+    $("sandboxStatus").textContent = "Running simulated virtual testbench...";
+    const data = await postJson("/api/virtual/scan", { inject_bark: true, drift_ppm: 47, inject_rattle: true });
+    applyScan(data);
+    $("sandboxStatus").textContent = `Simulated demo complete (bark frames skipped: ${data.bark_quarantined_frames}, drift: ${data.drift_ppm} ppm). Switch to Step 3 to inspect.`;
   });
 }
 
-function playTasteVariant(variant) {
-  const el = ensureAudioEl();
-  const params = state.currentPair
-    ? variant === "taste_a"
-      ? state.currentPair.a
-      : state.currentPair.b
-    : { bass_db: 3.5, tilt_db_oct: -0.8, voice_db: 0.0 };
-  const q = new URLSearchParams({
-    variant,
-    bass_db: String(params.bass_db),
-    tilt_db_oct: String(params.tilt_db_oct),
-    voice_db: String(params.voice_db),
-    t: String(Date.now()),
-  });
-  el.loop = false;
-  el.src = `/api/audio/stem/walking_bass?${q.toString()}`;
-  $("stemStatus").textContent = variant === "taste_a" ? "Playing Option A" : "Playing Option B";
-  el.play().catch(() => {});
-}
-
-function stopStemAudio() {
-  if (state.audioEl) {
-    state.audioEl.pause();
-    state.audioEl.currentTime = 0;
-  }
-  $("stemStatus").textContent = "Stopped";
-}
-
-async function recordBrowserMic(isVerification = false) {
-  const note = $("browserMicNote");
-  const btn = $("btnBrowserMic");
-  const meterFill = $("micLevelFill");
-  const meterLabel = $("micLevelLabel");
-  const autoProbe = $("toggleAutoProbe") ? $("toggleAutoProbe").checked : true;
-
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    note.textContent = "Mic access needs HTTPS or localhost.";
-    return;
-  }
-  btn.disabled = true;
-  note.textContent = isVerification
-    ? "Verifying live filter — requesting mic..."
-    : "Requesting mic access...";
-
-  let sr = 48000;
-  let merged = null;
-  let voiceDspDisabled = false;
-  let probeStarted = false;
-
-  // Phase 1: Acquire mic, optionally play soft rushing sound from laptop, capture 4.5 s
-  try {
-    const stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        echoCancellation: false,
-        noiseSuppression: false,
-        autoGainControl: false,
-      },
-    });
-    const track = stream.getAudioTracks()[0];
-    const settings = track.getSettings ? track.getSettings() : {};
-    voiceDspDisabled =
-      settings.echoCancellation === false ||
-      settings.noiseSuppression === false ||
-      settings.autoGainControl === false;
-
-    if (autoProbe) {
-      note.textContent = "Starting soft sound from laptop speakers...";
-      try {
-        await postJson("/api/live/probe/start", {
-          duration_s: 6.5,
-          rms: 0.08,
-          keep_filter_active: Boolean(isVerification),
-        });
-        probeStarted = true;
-        await new Promise((r) => setTimeout(r, 400));
-      } catch (err) {
-        console.warn("Auto probe unavailable, continuing mic-only:", err);
-      }
-    }
-
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    const ctx = new AudioCtx();
-    if (ctx.state === "suspended") {
-      await ctx.resume();
-    }
-    const src = ctx.createMediaStreamSource(stream);
-    const proc = ctx.createScriptProcessor(4096, 1, 1);
-    const silentGain = ctx.createGain();
-    silentGain.gain.value = 0;
-
-    const chunks = [];
-    let total = 0;
-    const targetSamples = Math.round(ctx.sampleRate * 4.5);
-
-    note.textContent = "Slowly wave this phone in a small circle around your head!";
-    $("captureStatus").textContent = isVerification
-      ? "Measuring with filter ON..."
-      : "Listening from this device...";
-
-    await new Promise((resolve) => {
-      proc.onaudioprocess = (ev) => {
-        const ch = ev.inputBuffer.getChannelData(0);
-        chunks.push(new Float32Array(ch));
-        total += ch.length;
-
-        let sumSq = 0;
-        let peak = 0;
-        for (let i = 0; i < ch.length; i++) {
-          const a = Math.abs(ch[i]);
-          if (a > peak) peak = a;
-          sumSq += ch[i] * ch[i];
-        }
-        const rms = Math.sqrt(sumSq / Math.max(1, ch.length));
-        const rmsDb = 20 * Math.log10(Math.max(rms, 1e-5));
-        const meterPct = Math.max(2, Math.min(100, Math.round(((rmsDb + 60) / 58) * 100)));
-        if (meterFill) {
-          meterFill.style.width = `${meterPct}%`;
-          meterFill.classList.toggle("is-quiet", rmsDb < -48);
-          meterFill.classList.toggle("is-hot", peak > 0.92);
-        }
-        if (meterLabel) {
-          meterLabel.textContent = peak > 0.92 ? "Too loud" : rmsDb < -48 ? "Too quiet" : "Great level";
-        }
-
-        const pct = Math.min(100, Math.round((total / targetSamples) * 100));
-        $("capturePct").textContent = `${pct}%`;
-        $("captureRingArc").style.strokeDashoffset = (RING_CIRC * (1 - pct / 100)).toFixed(2);
-        if (total >= targetSamples) resolve();
-      };
-      src.connect(proc);
-      proc.connect(silentGain);
-      silentGain.connect(ctx.destination);
-    });
-
-    proc.disconnect();
-    silentGain.disconnect();
-    src.disconnect();
-    stream.getTracks().forEach((t) => t.stop());
-    sr = ctx.sampleRate;
-    await ctx.close();
-
-    merged = new Float32Array(total);
-    let off = 0;
-    for (const c of chunks) {
-      merged.set(c, off);
-      off += c.length;
-    }
-  } catch (err) {
-    const name = err && err.name ? err.name : "";
-    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
-      note.textContent = "Microphone permission was denied — allow mic access in your browser settings.";
-    } else if (name === "NotFoundError") {
-      note.textContent = "No microphone was found on this device.";
-    } else {
-      note.textContent = `Could not start microphone: ${name || (err && err.message) || "unknown error"}`;
-    }
-    console.warn(err);
-    if (probeStarted) {
-      postJson("/api/live/probe/stop", {}).catch(() => {});
-    }
-    if (meterFill) meterFill.style.width = "0%";
-    if (meterLabel) meterLabel.textContent = "Mic idle";
-    btn.disabled = false;
-    return;
-  } finally {
-    if (probeStarted) {
-      postJson("/api/live/probe/stop", {}).catch(() => {});
-    }
-  }
-
-  // Phase 2: Upload and analyze captured audio
-  try {
-    note.textContent = isVerification
-      ? "Comparing verified live measurement..."
-      : "Analyzing your real room recording...";
-    const compact = new Array(merged.length);
-    for (let i = 0; i < merged.length; i++) {
-      compact[i] = Math.round(merged[i] * 1e5) / 1e5;
-    }
-
-    const resp = await postJson("/api/live/analyze-pcm", {
-      sample_rate: sr,
-      mode: "mmm",
-      pcm_mic: compact,
-      voice_dsp_disabled: voiceDspDisabled,
-      is_verification: Boolean(isVerification),
-    });
-    if (resp.scan) {
-      applyScanData(resp.scan);
-    }
-
-    state.hasMeasured = true;
-    setJourneyStep(isVerification || state.pwLiveActive ? 3 : 1);
-    $("captureStatus").textContent = isVerification
-      ? "Live filter verified!"
-      : "Room measured! Check your plan below.";
-    note.textContent = resp.warnings.length
-      ? resp.warnings[0]
-      : `Heard ${resp.frames_kept} clean frames (${resp.frames_quarantined} skipped).`;
-  } catch (err) {
-    note.textContent = `Recorded audio, but analysis failed: ${err && err.message ? err.message : "unknown error"}`;
-    console.warn(err);
-  } finally {
-    if (meterFill) meterFill.style.width = "0%";
-    if (meterLabel) meterLabel.textContent = "Done";
-    btn.disabled = false;
-  }
-}
-
-async function runLaptopSweep(keepFilterActive = false) {
-  const btn = $("btnLaptopSweep");
-  const note = $("browserMicNote");
-  btn.disabled = true;
-  note.textContent = keepFilterActive
-    ? "Running verification sweep through active Room Filter..."
-    : "Running sweep on your laptop speakers and mic...";
-  $("captureStatus").textContent = keepFilterActive ? "Verifying live..." : "Sweeping room...";
-  try {
-    const resp = await postJson("/api/live/capture-sweep", {
-      keep_filter_active: Boolean(keepFilterActive),
-    });
-    if (resp.scan) {
-      applyScanData(resp.scan);
-    }
-    state.hasMeasured = true;
-    setJourneyStep(keepFilterActive || state.pwLiveActive ? 3 : 1);
-    $("capturePct").textContent = "100%";
-    $("captureRingArc").style.strokeDashoffset = "0";
-    $("captureStatus").textContent = keepFilterActive
-      ? "Live filter verified!"
-      : "Laptop sweep complete!";
-    note.textContent = resp.message;
-  } catch (err) {
-    note.textContent = `Laptop sweep unavailable: ${err && err.message ? err.message : "check audio devices"}`;
-    console.warn(err);
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-async function runVerifyAfter() {
-  if (!state.scan || state.scan.is_simulated) return;
-  if (state.scan.data_source === "measured_laptop_sweep") {
-    await runLaptopSweep(true);
-  } else {
-    await recordBrowserMic(true);
-  }
-}
-
-async function runMusicTune() {
-  const btn = $("btnMusicTune");
-  btn.disabled = true;
-  $("musicLockRow").style.display = "flex";
-  $("browserMicNote").textContent = "Listening to music balance...";
-  try {
-    const resp = await postJson("/api/live/music-tune", { duration_s: 3.0 });
-    $("lockBass").classList.toggle("is-locked", resp.bass_locked);
-    $("lockVocals").classList.toggle("is-locked", resp.vocals_locked);
-    $("lockTreble").classList.toggle("is-locked", resp.treble_locked);
-    $("browserMicNote").textContent = resp.status_text;
-    if ($("proMusicCohOut")) {
-      $("proMusicCohOut").textContent = `${resp.mean_coherence.toFixed(2)} (${resp.valid_pct.toFixed(0)}% valid)`;
-    }
-  } catch (err) {
-    $("browserMicNote").textContent = "Play music or switch to the 15-Second Scan.";
-    console.warn(err);
-  } finally {
-    btn.disabled = false;
-  }
-}
-
-async function refreshPipeWireStatus() {
-  try {
-    const res = await fetch("/api/pipewire/status");
-    const st = await res.json();
-    state.pwLiveActive = Boolean(st.live_active);
-    const label = st.live_active
-      ? `LIVE (${st.band_count} bands)`
-      : st.applied
-      ? `Saved (${st.band_count} bands)`
-      : "Off";
-    if ($("pwStatusPill")) $("pwStatusPill").textContent = label;
-    if ($("proPwStatusOut")) $("proPwStatusOut").textContent = label;
-    if (state.scan && state.scan.action_plan) renderActionPlan(state.scan.action_plan);
-    if (st.live_active) setJourneyStep(3);
-  } catch (_) {}
-}
-
-async function applyPipeWire() {
-  try {
-    const st = await postJson("/api/pipewire/apply", {});
-    $("magicExportFeedback").textContent = st.message;
-    state.pwLiveActive = Boolean(st.live_active);
-    refreshPipeWireStatus();
-  } catch (err) {
-    $("magicExportFeedback").textContent = "Could not apply Linux audio profile.";
-  }
-}
-
-async function bypassPipeWire() {
-  try {
-    const st = await postJson("/api/pipewire/bypass", {});
-    $("magicExportFeedback").textContent = st.message;
-    state.pwLiveActive = false;
-    refreshPipeWireStatus();
-  } catch (err) {
-    $("magicExportFeedback").textContent = "Could not turn off Linux audio profile.";
-  }
-}
-
-initTabs();
 initEvents();
 checkHealth();
-fetchRoomProfile();
+loadSession();
 refreshPipeWireStatus();
-updateProvenanceBanner(null);
-drawFrPlot(null);
-fetchNextPreference();

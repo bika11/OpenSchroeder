@@ -15,7 +15,7 @@ use openschroeder_core::drc::{
 use openschroeder_core::measurement::{
     build_farina_inverse, deconvolve_ess, detect_bsr_rattle, estimate_and_correct_drift,
     frame_with_timing_chirps, generate_novak_ess, lucky_mmm_stream, music_ltw_transfer_function,
-    RattleSource,
+    ChirpFrameMeta, EssMeta, RattleSource,
 };
 use openschroeder_core::placement::{analyze_grade, GradeReport};
 use openschroeder_core::preference::{measure_lufs_ebur128, TasteParams};
@@ -37,11 +37,25 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::dsp_api::{
-    build_action_plan, format_knob_advice, normalize_speaker_type, run_virtual_scan, ActionPlan,
-    BsrRattleSummary, EarlyReflectionSummary, MagicModeSummary, RoomProfile, RoomSummary,
-    VirtualScanRequest, VirtualScanResponse,
+    build_action_plan, compute_measurement_metrics, format_knob_advice, normalize_speaker_type,
+    run_virtual_scan, ActionPlan, BsrRattleSummary, EarlyReflectionSummary, MagicModeSummary,
+    RoomProfile, RoomSummary, VirtualScanRequest, VirtualScanResponse,
 };
+use crate::setup_api::{record_saved_run, save_studio_session};
 use crate::{AppState, AudioBackendMode};
+
+/// Deterministic Novak ESS probe shared by both laptop sweep and phone-mic sweep.
+pub fn build_ess_probe_signal(fs: u32) -> (Vec<f64>, EssMeta, ChirpFrameMeta, usize) {
+    let (ess, ess_meta) = generate_novak_ess(fs, 30.0, 18_000.0, 2.5, 0.25);
+    let (framed, tx_meta) = frame_with_timing_chirps(&ess, fs, 0.2, 0.4);
+    let lead_pad = (0.15 * fs as f64) as usize;
+    let tail_pad = (0.15 * fs as f64) as usize;
+    let mut tx_f64 = Vec::with_capacity(lead_pad + framed.len() + tail_pad);
+    tx_f64.resize(lead_pad, 0.0);
+    tx_f64.extend_from_slice(&framed);
+    tx_f64.resize(tx_f64.len() + tail_pad, 0.0);
+    (tx_f64, ess_meta, tx_meta, framed.len())
+}
 
 fn round2(v: f64) -> f64 {
     if v.is_finite() {
@@ -143,15 +157,15 @@ fn build_scan_from_curve(
     });
     knobs.summary = format_knob_advice(&knobs, &room_profile.speaker_type);
 
-    let mut jargon_hits = Vec::new();
+    let mut jargon_hits: Vec<String> = Vec::new();
     for text in [
         score_before.quick_win.title.as_str(),
         score_before.quick_win.action.as_str(),
         knobs.summary.as_str(),
     ] {
-        jargon_hits.extend(find_banned_jargon(text));
+        jargon_hits.extend(find_banned_jargon(text).into_iter().map(|s| s.to_string()));
     }
-    jargon_hits.sort_unstable();
+    jargon_hits.sort();
     jargon_hits.dedup();
     let jargon_clean = jargon_hits.is_empty();
 
@@ -196,6 +210,7 @@ fn build_scan_from_curve(
         verified_mag_db: None,
         verified_score_after: None,
         verified_source: None,
+        metrics: None,
     }
 }
 
@@ -328,6 +343,7 @@ pub struct ProbeStartRequest {
     pub output_device: Option<String>,
     #[serde(default)]
     pub keep_filter_active: bool,
+    pub kind: Option<String>,
 }
 
 fn default_probe_dur() -> f32 {
@@ -364,10 +380,16 @@ pub async fn api_live_probe_start(
 
     let player = state.probe_player.clone();
     let out_dev = req.output_device.clone();
+    let kind = req.kind.clone().unwrap_or_else(|| "ess".to_string()).to_lowercase();
     let mut status = tokio::task::spawn_blocking(move || {
         let fs = 48_000_u32;
-        let noise = generate_soft_pink_noise(fs, dur, rms);
-        player.start(noise, fs, out_dev.as_deref())
+        let samples: Vec<f32> = if kind == "pink" {
+            generate_soft_pink_noise(fs, dur, rms)
+        } else {
+            let (ess_f64, _, _, _) = build_ess_probe_signal(fs);
+            ess_f64.into_iter().map(|v| v as f32).collect()
+        };
+        player.start(samples, fs, out_dev.as_deref())
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
@@ -616,18 +638,15 @@ pub async fn api_live_capture_sweep(
     // Live hardware cpal duplex capture
     let in_dev = req.input_device.clone();
     let out_dev = req.output_device.clone();
-    let (resp, scan, corr) = tokio::task::spawn_blocking(move || {
+    let (resp, mut scan, corr, noise_floor_dbfs, snr_db) = tokio::task::spawn_blocking(move || {
         let fs = 48_000_u32;
         let f_min = room.speaker_f_min_hz();
-        let (ess, ess_meta) = generate_novak_ess(fs, 30.0, 18_000.0, 2.0, 0.25);
-        let (framed, tx_meta) = frame_with_timing_chirps(&ess, fs, 0.2, 0.5);
-        // Pad 150 ms silence on BOTH ends so hardware fade-in/out never truncates timing chirps.
-        let lead_pad = (0.15 * fs as f64) as usize;
-        let tail_pad = (0.15 * fs as f64) as usize;
-        let mut tx_f64 = Vec::with_capacity(lead_pad + framed.len() + tail_pad);
-        tx_f64.resize(lead_pad, 0.0);
-        tx_f64.extend_from_slice(&framed);
-        tx_f64.resize(tx_f64.len() + tail_pad, 0.0);
+        let (ess_probe, ess_meta, tx_meta, framed_len) = build_ess_probe_signal(fs);
+        // Prepend 0.8 s silence to measure real room noise floor & SNR on every sweep.
+        let silence_len = (0.8 * fs as f64) as usize;
+        let mut tx_f64 = Vec::with_capacity(silence_len + ess_probe.len());
+        tx_f64.resize(silence_len, 0.0);
+        tx_f64.extend_from_slice(&ess_probe);
         let tx_f32: Vec<f32> = tx_f64.iter().map(|&v| v as f32).collect();
 
         let cap = run_cpal_duplex_capture(&tx_f32, fs, in_dev.as_deref(), out_dev.as_deref())
@@ -636,13 +655,18 @@ pub async fn api_live_capture_sweep(
         if cap.howling_tripped {
             return Err("Safety stop: feedback howling detected and muted automatically (< 30 ms).".to_string());
         }
-        let min_len = framed.len().saturating_sub((0.08 * fs as f64) as usize);
+        let min_len = silence_len + framed_len.saturating_sub((0.08 * fs as f64) as usize);
         if cap.samples.len() < min_len {
             return Err("Audio capture ended slightly early — wait a moment and try the sweep again.".to_string());
         }
 
-        let (rms_dbfs, peak_dbfs) = compute_level_dbfs(&cap.samples);
-        let (aligned, drift_info) = estimate_and_correct_drift(&cap.samples, &tx_meta, cap.sample_rate);
+        let quiet_end = ((0.65 * cap.sample_rate as f64) as usize).min(cap.samples.len() / 3);
+        let (noise_floor_dbfs, _) = compute_level_dbfs(&cap.samples[..quiet_end]);
+        let sweep_audio = &cap.samples[silence_len.min(cap.samples.len())..];
+        let (rms_dbfs, peak_dbfs) = compute_level_dbfs(sweep_audio);
+        let snr_db = round2((rms_dbfs - noise_floor_dbfs).max(0.0));
+
+        let (aligned, drift_info) = estimate_and_correct_drift(sweep_audio, &tx_meta, cap.sample_rate);
         // Reject implausible sync locks (e.g., reflection locking > 500 ppm on single-device loopback).
         let drift_ok = drift_info.aligned
             && drift_info.drift_ppm.abs() <= 500.0
@@ -656,8 +680,8 @@ pub async fn api_live_capture_sweep(
             let (ir_out, pk) = deconvolve_ess(sl, &inv);
             (sl.to_vec(), Some(round2(drift_info.drift_ppm)), ir_out, pk)
         } else {
-            let (ir_out, pk) = deconvolve_ess(&cap.samples, &inv);
-            (cap.samples.clone(), None, ir_out, pk)
+            let (ir_out, pk) = deconvolve_ess(sweep_audio, &inv);
+            (sweep_audio.to_vec(), None, ir_out, pk)
         };
 
         let freqs = log_freqs(96, f_min, 16_000.0);
@@ -786,7 +810,7 @@ pub async fn api_live_capture_sweep(
         } else if keep_filter {
             format!("Verified live through active filter on '{}' -> '{}'.", cap.output_device, cap.input_device)
         } else {
-            format!("Live capture complete on '{}' -> '{}'.", cap.output_device, cap.input_device)
+            format!("Live sweep complete (SNR {snr_db:.1} dB) on '{}' -> '{}'.", cap.output_device, cap.input_device)
         };
 
         let mut scan = build_scan_from_curve(
@@ -809,14 +833,38 @@ pub async fn api_live_capture_sweep(
             0,
             action_plan.clone(),
         );
+        scan.metrics = Some(compute_measurement_metrics(
+            &scan.freqs_hz,
+            &scan.mag_db,
+            &scan.target_db,
+            &scan.corrected_db,
+            None,
+            Some(noise_floor_dbfs),
+            Some(snr_db),
+            None,
+        ));
 
         let mut maybe_updated_corr = Some(corr.clone());
         if let Some(mut baseline) = existing_baseline {
             let ver_mag = interp_mag(&freqs, &mag_db, &baseline.freqs_hz);
             if let Ok(ver_score) = compute_sound_score(&baseline.freqs_hz, &ver_mag, &baseline.target_db) {
-                baseline.verified_mag_db = Some(ver_mag.into_iter().map(round2).collect());
+                let ver_rounded: Vec<f64> = ver_mag.into_iter().map(round2).collect();
+                let prev_rep = baseline.metrics.as_ref().and_then(|m| m.repeatability_rms_db);
+                let prev_nf = baseline.metrics.as_ref().and_then(|m| m.noise_floor_dbfs).or(Some(noise_floor_dbfs));
+                let prev_snr = baseline.metrics.as_ref().and_then(|m| m.snr_db).or(Some(snr_db));
+                baseline.verified_mag_db = Some(ver_rounded.clone());
                 baseline.verified_score_after = Some(ver_score);
                 baseline.verified_source = Some("measured_laptop_sweep".to_string());
+                baseline.metrics = Some(compute_measurement_metrics(
+                    &baseline.freqs_hz,
+                    &baseline.mag_db,
+                    &baseline.target_db,
+                    &baseline.corrected_db,
+                    Some(&ver_rounded),
+                    prev_nf,
+                    prev_snr,
+                    prev_rep,
+                ));
                 scan = baseline;
                 maybe_updated_corr = None;
             }
@@ -850,15 +898,43 @@ pub async fn api_live_capture_sweep(
             scan: scan.clone(),
         };
 
-        Ok::<(CaptureSweepResponse, VirtualScanResponse, Option<CanonicalCorrection>), String>((
+        Ok::<(CaptureSweepResponse, VirtualScanResponse, Option<CanonicalCorrection>, f64, f64), String>((
             resp,
             scan,
             maybe_updated_corr,
+            noise_floor_dbfs,
+            snr_db,
         ))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+
+    let mut resp = resp;
+    if !keep_filter {
+        let mut sess = state.session.write().await;
+        let saved = record_saved_run(
+            &mut sess,
+            "Laptop Sweep",
+            "measured_laptop_sweep",
+            scan.clone(),
+            Some(noise_floor_dbfs),
+            Some(snr_db),
+        );
+        scan = saved.scan;
+        resp.scan = scan.clone();
+    } else {
+        let mut sess = state.session.write().await;
+        if let Some(active_id) = sess.active_run_id.clone() {
+            if let Some(r) = sess.runs.iter_mut().find(|r| r.id == active_id) {
+                if let Some(m) = scan.metrics.clone() {
+                    r.metrics = m;
+                }
+                r.scan = scan.clone();
+            }
+            save_studio_session(&sess);
+        }
+    }
 
     *state.last_scan.write().await = Some(scan);
     if let Some(c) = corr {
@@ -882,6 +958,7 @@ pub struct AnalyzePcmRequest {
     pub voice_dsp_disabled: bool,
     #[serde(default)]
     pub is_verification: bool,
+    pub silence_s: Option<f64>,
 }
 
 fn default_mmm_mode() -> String {
@@ -936,14 +1013,54 @@ pub async fn api_live_analyze_pcm(
     if let Some(mut baseline) = existing_baseline {
         let ver_mag = interp_mag(&resp.freqs_hz, &resp.mag_db, &baseline.freqs_hz);
         if let Ok(ver_score) = compute_sound_score(&baseline.freqs_hz, &ver_mag, &baseline.target_db) {
-            baseline.verified_mag_db = Some(ver_mag.into_iter().map(round2).collect());
+            let ver_rounded: Vec<f64> = ver_mag.into_iter().map(round2).collect();
+            let prev_nf = baseline.metrics.as_ref().and_then(|m| m.noise_floor_dbfs);
+            let prev_snr = baseline.metrics.as_ref().and_then(|m| m.snr_db);
+            let prev_rep = baseline.metrics.as_ref().and_then(|m| m.repeatability_rms_db);
+            baseline.verified_mag_db = Some(ver_rounded.clone());
             baseline.verified_score_after = Some(ver_score);
-            baseline.verified_source = Some("measured_phone_mic".to_string());
+            baseline.verified_source = Some(resp.scan.data_source.clone());
+            baseline.metrics = Some(compute_measurement_metrics(
+                &baseline.freqs_hz,
+                &baseline.mag_db,
+                &baseline.target_db,
+                &baseline.corrected_db,
+                Some(&ver_rounded),
+                prev_nf,
+                prev_snr,
+                prev_rep,
+            ));
             scan = baseline.clone();
             resp.scan = baseline;
+            {
+                let mut sess = state.session.write().await;
+                if let Some(active_id) = sess.active_run_id.clone() {
+                    if let Some(r) = sess.runs.iter_mut().find(|r| r.id == active_id) {
+                        if let Some(m) = scan.metrics.clone() {
+                            r.metrics = m;
+                        }
+                        r.scan = scan.clone();
+                    }
+                    save_studio_session(&sess);
+                }
+            }
             *state.last_scan.write().await = Some(scan);
             return Ok(Json(resp));
         }
+    }
+
+    let nf = scan.metrics.as_ref().and_then(|m| m.noise_floor_dbfs);
+    let snr = scan.metrics.as_ref().and_then(|m| m.snr_db);
+    let label_prefix = if scan.data_source == "measured_phone_sweep" {
+        "Phone Sweep"
+    } else {
+        "Phone Mic"
+    };
+    {
+        let mut sess = state.session.write().await;
+        let saved = record_saved_run(&mut sess, label_prefix, &scan.data_source, scan.clone(), nf, snr);
+        scan = saved.scan;
+        resp.scan = scan.clone();
     }
 
     *state.last_scan.write().await = Some(scan);
@@ -958,7 +1075,16 @@ fn analyze_pcm_inner(
 ) -> Result<(AnalyzePcmResponse, VirtualScanResponse, CanonicalCorrection), String> {
     let fs = req.sample_rate.clamp(8_000, 192_000);
     let mic: Vec<f64> = req.pcm_mic.iter().map(|&v| v as f64).collect();
-    let (rms_dbfs, peak_dbfs) = compute_level_dbfs(&mic);
+    let silence_s = req.silence_s.unwrap_or(1.0).clamp(0.0, 2.5);
+    let silence_len = ((silence_s * fs as f64) as usize).min(mic.len() / 2);
+    let (noise_floor_opt, signal_slice) = if silence_len >= 1024 {
+        let (nf, _) = compute_level_dbfs(&mic[..silence_len]);
+        (Some(nf), &mic[silence_len..])
+    } else {
+        (None, &mic[..])
+    };
+    let (rms_dbfs, peak_dbfs) = compute_level_dbfs(signal_slice);
+    let snr_opt = noise_floor_opt.map(|nf| round2((rms_dbfs - nf).max(0.0)));
     let ref_opt: Option<Vec<f64>> = req
         .pcm_ref
         .as_ref()
@@ -974,11 +1100,97 @@ fn analyze_pcm_inner(
     }
 
     let f_min = room.speaker_f_min_hz();
-    let nfft = if mic.len() >= 4096 { 2048 } else { 1024 };
+    let nfft = if signal_slice.len() >= 4096 { 2048 } else { 1024 };
+
+    let mut data_source = "measured_phone_mic".to_string();
+    let mut drift_opt: Option<f64> = None;
+    let mut nmp_mask_opt: Option<Vec<f64>> = None;
+    let mut bsr_rattle_opt: Option<BsrRattleSummary> = None;
+    let mut grade_opt: Option<GradeReport> = None;
+    let mut room_knowledge_opt: Option<f64> = None;
+
     let (freqs_hz, mag_db, frames_kept, frames_quarantined) =
-        if req.mode == "music" && ref_opt.is_some() {
+        if req.mode == "ess" && signal_slice.len() >= fs as usize {
+            data_source = "measured_phone_sweep".to_string();
+            let (_probe, ess_meta, tx_meta, _) = build_ess_probe_signal(fs);
+            let inv = build_farina_inverse(None, &ess_meta);
+            let min_drift_len = tx_meta.delta_n_tx + tx_meta.chirp_len / 2;
+            let (ess_slice, ir, peak_idx) = if signal_slice.len() >= min_drift_len {
+                let (aligned, drift_info) = estimate_and_correct_drift(signal_slice, &tx_meta, fs);
+                let drift_ok = drift_info.aligned
+                    && drift_info.drift_ppm.abs() <= 500.0
+                    && drift_info.pre_peak > 1e-4
+                    && drift_info.post_peak > 1e-4;
+                if drift_ok {
+                    drift_opt = Some(round2(drift_info.drift_ppm));
+                    let s0 = tx_meta.ess_start.min(aligned.len());
+                    let s1 = (s0 + tx_meta.ess_len + (0.3 * fs as f64) as usize).min(aligned.len());
+                    let sl = &aligned[s0..s1];
+                    let (ir_out, pk) = deconvolve_ess(sl, &inv);
+                    (sl.to_vec(), ir_out, pk)
+                } else {
+                    let (ir_out, pk) = deconvolve_ess(signal_slice, &inv);
+                    (signal_slice.to_vec(), ir_out, pk)
+                }
+            } else {
+                let (ir_out, pk) = deconvolve_ess(signal_slice, &inv);
+                (signal_slice.to_vec(), ir_out, pk)
+            };
+
+            let grid = log_freqs(96, f_min, 16_000.0);
+            let h_fdw = openschroeder_core::drc::fdw_response(&ir, peak_idx, fs as f64, &grid, 8.0, 0.25)
+                .map_err(|e| e.to_string())?;
+            let raw_db: Vec<f64> = h_fdw.iter().map(|c| 20.0 * c.norm().max(1e-12).log10()).collect();
+
+            let crop_start = peak_idx.saturating_sub((0.015 * fs as f64) as usize);
+            let crop_end = (peak_idx + (0.35 * fs as f64) as usize).min(ir.len());
+            let ir_crop = &ir[crop_start..crop_end];
+
+            let rattle = detect_bsr_rattle(&ess_slice[..ess_meta.n_samples.min(ess_slice.len())], &ir, &ess_meta, fs);
+            bsr_rattle_opt = Some(BsrRattleSummary {
+                detected: rattle.detected,
+                crest_db_max: round2(rattle.crest_db_max),
+                kurtosis_max: round2(rattle.kurtosis_max),
+                f_exc_hz: rattle.f_exc_hz.map(round2),
+                lag_ms: rattle.events.first().map(|e| round2(e.lag_ms)),
+                extra_path_m: rattle.extra_path_m.map(round2),
+                source_type: rattle.source_type.map(|s| match s {
+                    RattleSource::SpeakerDefect => "SpeakerDefect".to_string(),
+                    RattleSource::RoomRattle => "RoomRattle".to_string(),
+                }),
+                explanation: if rattle.detected {
+                    format!("Rattle burst detected near {:.0} Hz.", rattle.f_exc_hz.unwrap_or(68.0))
+                } else {
+                    "Measured clean — no rattle bursts detected in your room.".to_string()
+                },
+            });
+
+            let n_fft = (4 * ir_crop.len()).max(4096).next_power_of_two();
+            nmp_mask_opt = cepstrum_min_phase_split(ir_crop, Some(n_fft)).ok().and_then(|(h_min_full, _)| {
+                let half = n_fft / 2;
+                let h_min_sub: Vec<_> = grid
+                    .iter()
+                    .map(|&f| {
+                        let pos = (f * n_fft as f64 / fs as f64).clamp(0.0, half as f64);
+                        let i0 = pos.floor() as usize;
+                        let i1 = (i0 + 1).min(half);
+                        let t = pos - i0 as f64;
+                        h_min_full[i0] * (1.0 - t) + h_min_full[i1] * t
+                    })
+                    .collect();
+                openschroeder_core::drc::nmp_null_mask(&grid, &h_fdw, &h_min_sub, None).ok()
+            });
+
+            let rg = RoomGeometry { lx: room.lx, ly: room.ly, lz: room.lz, ..RoomGeometry::default() };
+            let spk = Vec3::new(room.speaker[0], room.speaker[1], room.speaker[2]);
+            let mic_v = Vec3::new(room.mic[0], room.mic[1], room.mic[2]);
+            grade_opt = analyze_grade(ir_crop, fs, rg.volume_m3(), rg.speed_of_sound, spk.dist(&mic_v), Some(rg.sabine_rt60()), None).ok();
+            room_knowledge_opt = Some(100.0);
+
+            (grid, raw_db, 96, 0)
+        } else if req.mode == "music" && ref_opt.is_some() {
             let r = ref_opt.as_ref().unwrap();
-            let ltf = music_ltw_transfer_function(r, &mic, fs, 12, 0.55);
+            let ltf = music_ltw_transfer_function(r, signal_slice, fs, 12, 0.55);
             let mut pairs: Vec<(f64, f64)> = ltf
                 .freqs
                 .iter()
@@ -1000,16 +1212,21 @@ fn analyze_pcm_inner(
             let ms_out: Vec<f64> = pairs.iter().map(|p| p.1).collect();
             (fs_out, ms_out, ltf.valid.iter().filter(|&&v| v).count(), 0)
         } else {
-            let mmm = lucky_mmm_stream(&mic, ref_opt.as_deref(), fs, nfft, 2.8);
+            let mmm = lucky_mmm_stream(signal_slice, ref_opt.as_deref(), fs, nfft, 2.8);
             let mut fs_out = Vec::new();
             let mut ms_out = Vec::new();
             for (&f, &p) in mmm.freqs.iter().zip(mmm.psd.iter()) {
                 if (f_min..=16_000.0).contains(&f) && p.is_finite() {
+                    // Compensate -3.01 dB/oct pink-noise slope when no reference track is supplied.
+                    let tilt_comp = if ref_opt.is_none() {
+                        10.0 * (f / 1000.0).log10()
+                    } else {
+                        0.0
+                    };
                     fs_out.push(f);
-                    ms_out.push(10.0 * p.max(1e-18).log10());
+                    ms_out.push(10.0 * p.max(1e-18).log10() + tilt_comp);
                 }
             }
-            // Downsample cleanly to ~96 log-spaced bins starting at the speaker's real floor.
             let grid = log_freqs(96, f_min, 16_000.0);
             let interp = interp_mag(&fs_out, &ms_out, &grid);
             (grid, interp, mmm.n_frames_kept, mmm.quarantined_indices.len())
@@ -1061,9 +1278,8 @@ fn analyze_pcm_inner(
             .iter()
             .all(|a| find_banned_jargon(&a.title).is_empty() && find_banned_jargon(&a.detail).is_empty());
 
-    // Phone mic has no synchronized speaker reference: keep unmeasured sweep fields strictly `None`.
-    let scan = build_scan_from_curve(
-        "measured_phone_mic",
+    let mut scan = build_scan_from_curve(
+        &data_source,
         room,
         &freqs_hz,
         &mag_norm,
@@ -1073,15 +1289,25 @@ fn analyze_pcm_inner(
         &score_before,
         &score_after,
         knobs.summary.clone(),
-        None,
-        None,
-        None,
-        None,
-        None,
+        drift_opt,
+        nmp_mask_opt,
+        bsr_rattle_opt,
+        grade_opt,
+        room_knowledge_opt,
         frames_kept,
         frames_quarantined,
         action_plan.clone(),
     );
+    scan.metrics = Some(compute_measurement_metrics(
+        &scan.freqs_hz,
+        &scan.mag_db,
+        &scan.target_db,
+        &scan.corrected_db,
+        None,
+        noise_floor_opt,
+        snr_opt,
+        None,
+    ));
 
     Ok((
         AnalyzePcmResponse {

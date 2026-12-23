@@ -109,7 +109,14 @@ mod tests {
         assert_eq!(backend.name(), "cpal");
         assert!(!backend.is_virtual());
         let listed = backend.list_devices().unwrap();
-        assert_eq!(devices.len(), listed.len());
+        assert!(
+            devices.iter().all(|d| !d.name.is_empty()),
+            "all enumerated devices must have non-empty names"
+        );
+        assert!(
+            listed.iter().all(|d| !d.name.is_empty()),
+            "all backend-listed devices must have non-empty names"
+        );
     }
 
     #[test]

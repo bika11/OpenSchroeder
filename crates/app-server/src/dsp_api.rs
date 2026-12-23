@@ -112,16 +112,16 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MagicModeSummary {
     pub sound_score: SoundScoreCard,
     pub sound_score_after: SoundScoreCard,
     pub analog_knobs: AnalogKnobPlan,
     pub jargon_clean: bool,
-    pub jargon_hits: Vec<&'static str>,
+    pub jargon_hits: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BsrRattleSummary {
     pub detected: bool,
     pub crest_db_max: f64,
@@ -133,7 +133,7 @@ pub struct BsrRattleSummary {
     pub explanation: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EarlyReflectionSummary {
     pub order: usize,
     pub delay_ms: f64,
@@ -141,7 +141,7 @@ pub struct EarlyReflectionSummary {
     pub wall: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomSummary {
     pub lx: f64,
     pub ly: f64,
@@ -150,6 +150,125 @@ pub struct RoomSummary {
     pub rt60_s: f64,
     pub speaker: [f64; 3],
     pub mic: [f64; 3],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeasurementMetrics {
+    pub f_min_hz: f64,
+    pub f_max_hz: f64,
+    pub rms_error_before_db: f64,
+    pub rms_error_predicted_db: f64,
+    pub rms_error_verified_db: Option<f64>,
+    pub worst_peak_db: f64,
+    pub worst_peak_hz: f64,
+    pub worst_dip_db: f64,
+    pub worst_dip_hz: f64,
+    pub noise_floor_dbfs: Option<f64>,
+    pub snr_db: Option<f64>,
+    pub repeatability_rms_db: Option<f64>,
+}
+
+fn median_val(vals: &[f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    let mut s = vals.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    s[s.len() / 2]
+}
+
+fn median_aligned_rms_err(mag: &[f64], target: &[f64]) -> (f64, Vec<f64>) {
+    let n = mag.len().min(target.len());
+    if n == 0 {
+        return (0.0, vec![]);
+    }
+    let raw: Vec<f64> = (0..n).map(|i| mag[i] - target[i]).collect();
+    let med = median_val(&raw);
+    let centered: Vec<f64> = raw.into_iter().map(|e| e - med).collect();
+    let rms = (centered.iter().map(|e| e * e).sum::<f64>() / n as f64).sqrt();
+    (rms, centered)
+}
+
+pub fn compute_curve_repeatability_db(
+    freqs_a: &[f64],
+    mag_a: &[f64],
+    freqs_b: &[f64],
+    mag_b: &[f64],
+) -> Option<f64> {
+    if freqs_a.len() < 4 || freqs_b.len() < 4 {
+        return None;
+    }
+    let f_lo = freqs_a[0].max(freqs_b[0]);
+    let f_hi = freqs_a[freqs_a.len() - 1].min(freqs_b[freqs_b.len() - 1]);
+    if f_hi <= f_lo {
+        return None;
+    }
+    let mut diffs = Vec::new();
+    for (&f, &ma) in freqs_a.iter().zip(mag_db_slice(mag_a)) {
+        if f >= f_lo && f <= f_hi && ma.is_finite() {
+            let mb = interp_db(f, freqs_b, mag_b);
+            if mb.is_finite() {
+                diffs.push(ma - mb);
+            }
+        }
+    }
+    if diffs.len() < 4 {
+        return None;
+    }
+    let med = median_val(&diffs);
+    let rms = (diffs.iter().map(|d| (d - med) * (d - med)).sum::<f64>() / diffs.len() as f64).sqrt();
+    Some(round2(rms))
+}
+
+fn mag_db_slice(m: &[f64]) -> impl Iterator<Item = &f64> {
+    m.iter()
+}
+
+pub fn compute_measurement_metrics(
+    freqs_hz: &[f64],
+    mag_db: &[f64],
+    target_db: &[f64],
+    corrected_db: &[f64],
+    verified_mag_db: Option<&[f64]>,
+    noise_floor_dbfs: Option<f64>,
+    snr_db: Option<f64>,
+    repeatability_rms_db: Option<f64>,
+) -> MeasurementMetrics {
+    let f_min_hz = freqs_hz.first().copied().unwrap_or(0.0);
+    let f_max_hz = freqs_hz.last().copied().unwrap_or(0.0);
+    let (rms_before, centered) = median_aligned_rms_err(mag_db, target_db);
+    let (rms_pred, _) = median_aligned_rms_err(corrected_db, target_db);
+    let rms_ver = verified_mag_db.map(|v| round2(median_aligned_rms_err(v, target_db).0));
+
+    let mut worst_peak_db = 0.0_f64;
+    let mut worst_peak_hz = f_min_hz;
+    let mut worst_dip_db = 0.0_f64;
+    let mut worst_dip_hz = f_min_hz;
+    for (&f, &e) in freqs_hz.iter().zip(centered.iter()) {
+        if e > worst_peak_db {
+            worst_peak_db = e;
+            worst_peak_hz = f;
+        }
+        if e < worst_dip_db {
+            worst_dip_db = e;
+            worst_dip_hz = f;
+        }
+    }
+
+    MeasurementMetrics {
+        f_min_hz: round2(f_min_hz),
+        f_max_hz: round2(f_max_hz),
+        rms_error_before_db: round2(rms_before),
+        rms_error_predicted_db: round2(rms_pred),
+        rms_error_verified_db: rms_ver,
+        worst_peak_db: round2(worst_peak_db),
+        worst_peak_hz: round2(worst_peak_hz),
+        worst_dip_db: round2(worst_dip_db),
+        worst_dip_hz: round2(worst_dip_hz),
+        noise_floor_dbfs: noise_floor_dbfs.map(round2),
+        snr_db: snr_db.map(round2),
+        repeatability_rms_db: repeatability_rms_db.map(round2),
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -479,7 +598,7 @@ pub fn re_solve_scan_for_taste(
         .map_err(|e| format!("analog knobs failed: {e}"))?;
     analog_knobs.summary = format_knob_advice(&analog_knobs, &room.speaker_type);
 
-    let mut jargon_hits = Vec::new();
+    let mut jargon_hits: Vec<String> = Vec::new();
     for text in [
         sound_score.quick_win.title.as_str(),
         sound_score.quick_win.action.as_str(),
@@ -487,9 +606,9 @@ pub fn re_solve_scan_for_taste(
         sound_score_after.quick_win.action.as_str(),
         analog_knobs.summary.as_str(),
     ] {
-        jargon_hits.extend(find_banned_jargon(text));
+        jargon_hits.extend(find_banned_jargon(text).into_iter().map(|s| s.to_string()));
     }
-    jargon_hits.sort_unstable();
+    jargon_hits.sort();
     jargon_hits.dedup();
     let jargon_clean = jargon_hits.is_empty();
 
@@ -510,8 +629,8 @@ pub fn re_solve_scan_for_taste(
     );
 
     let mut updated = existing.clone();
-    updated.target_db = anchored_target.into_iter().map(round2).collect();
-    updated.corrected_db = corrected_db;
+    updated.target_db = anchored_target.iter().map(|&v| round2(v)).collect();
+    updated.corrected_db = corrected_db.clone();
     updated.magic = MagicModeSummary {
         sound_score,
         sound_score_after,
@@ -527,11 +646,24 @@ pub fn re_solve_scan_for_taste(
     updated.verified_mag_db = None;
     updated.verified_score_after = None;
     updated.verified_source = None;
+    let prev_nf = existing.metrics.as_ref().and_then(|m| m.noise_floor_dbfs);
+    let prev_snr = existing.metrics.as_ref().and_then(|m| m.snr_db);
+    let prev_rep = existing.metrics.as_ref().and_then(|m| m.repeatability_rms_db);
+    updated.metrics = Some(compute_measurement_metrics(
+        freqs,
+        mag_db,
+        &updated.target_db,
+        &corrected_db,
+        None,
+        prev_nf,
+        prev_snr,
+        prev_rep,
+    ));
 
     Ok((updated, corr))
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VirtualScanResponse {
     pub data_source: String,
     pub is_simulated: bool,
@@ -563,6 +695,8 @@ pub struct VirtualScanResponse {
     pub verified_score_after: Option<SoundScoreCard>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub verified_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<MeasurementMetrics>,
 }
 
 pub fn run_virtual_scan(
@@ -789,7 +923,7 @@ pub fn run_virtual_scan(
     let analog_knobs = solve_analog_knobs(&freqs_hz, &mag_db, &anchored_target)
         .map_err(|e| format!("analog knobs failed: {e}"))?;
 
-    let mut jargon_hits = Vec::new();
+    let mut jargon_hits: Vec<String> = Vec::new();
     for text in [
         sound_score.quick_win.title.as_str(),
         sound_score.quick_win.action.as_str(),
@@ -797,9 +931,9 @@ pub fn run_virtual_scan(
         sound_score_after.quick_win.action.as_str(),
         analog_knobs.summary.as_str(),
     ] {
-        jargon_hits.extend(find_banned_jargon(text));
+        jargon_hits.extend(find_banned_jargon(text).into_iter().map(|s| s.to_string()));
     }
-    jargon_hits.sort_unstable();
+    jargon_hits.sort();
     jargon_hits.dedup();
     let jargon_clean = jargon_hits.is_empty();
 
@@ -814,48 +948,59 @@ pub fn run_virtual_scan(
         true,
     );
 
-    let resp = VirtualScanResponse {
-        data_source: "simulated_demo".to_string(),
-        is_simulated: true,
-        magic: MagicModeSummary {
-            sound_score,
-            sound_score_after,
-            analog_knobs,
-            jargon_clean,
-            jargon_hits,
-        },
-        freqs_hz: freqs_hz.into_iter().map(round2).collect(),
-        mag_db: mag_db.into_iter().map(round2).collect(),
-        target_db: anchored_target.into_iter().map(round2).collect(),
-        corrected_db,
-        nmp_mask: Some(nmp_mask.into_iter().map(round2).collect()),
-        drift_ppm: Some(round2(drift_info.drift_ppm)),
-        drift_target_ppm: round2(drift_target),
-        bsr_rattle: Some(bsr_rattle),
-        grade: Some(grade),
-        sbir_notches,
-        early_reflections,
-        room_knowledge_pct: Some(round2(knowledge_pct)),
-        bark_quarantined_frames: mmm.quarantined_indices.len(),
-        total_frames: mmm.n_frames_total,
-        kept_frames: mmm.n_frames_kept,
-        biquads: ch0.biquads.clone(),
-        preamp_db: round2(correction.preamp_db),
-        headroom_loss_db: round2(correction.estimated_headroom_loss_db),
-        room: RoomSummary {
-            lx: room.lx,
-            ly: room.ly,
-            lz: room.lz,
-            schroeder_hz: round2(schroeder_hz),
-            rt60_s: round2(rt60_est),
-            speaker: [spk.x, spk.y, spk.z],
-            mic: [mic.x, mic.y, mic.z],
-        },
-        action_plan: Some(action_plan),
-        verified_mag_db: None,
-        verified_score_after: None,
-        verified_source: None,
-    };
+        let metrics = compute_measurement_metrics(
+            &freqs_hz,
+            &mag_db,
+            &anchored_target,
+            &corrected_db,
+            None,
+            None,
+            None,
+            None,
+        );
+        let resp = VirtualScanResponse {
+            data_source: "simulated_demo".to_string(),
+            is_simulated: true,
+            magic: MagicModeSummary {
+                sound_score,
+                sound_score_after,
+                analog_knobs,
+                jargon_clean,
+                jargon_hits,
+            },
+            freqs_hz: freqs_hz.into_iter().map(round2).collect(),
+            mag_db: mag_db.into_iter().map(round2).collect(),
+            target_db: anchored_target.into_iter().map(round2).collect(),
+            corrected_db,
+            nmp_mask: Some(nmp_mask.into_iter().map(round2).collect()),
+            drift_ppm: Some(round2(drift_info.drift_ppm)),
+            drift_target_ppm: round2(drift_target),
+            bsr_rattle: Some(bsr_rattle),
+            grade: Some(grade),
+            sbir_notches,
+            early_reflections,
+            room_knowledge_pct: Some(round2(knowledge_pct)),
+            bark_quarantined_frames: mmm.quarantined_indices.len(),
+            total_frames: mmm.n_frames_total,
+            kept_frames: mmm.n_frames_kept,
+            biquads: ch0.biquads.clone(),
+            preamp_db: round2(correction.preamp_db),
+            headroom_loss_db: round2(correction.estimated_headroom_loss_db),
+            room: RoomSummary {
+                lx: room.lx,
+                ly: room.ly,
+                lz: room.lz,
+                schroeder_hz: round2(schroeder_hz),
+                rt60_s: round2(rt60_est),
+                speaker: [spk.x, spk.y, spk.z],
+                mic: [mic.x, mic.y, mic.z],
+            },
+            action_plan: Some(action_plan),
+            verified_mag_db: None,
+            verified_score_after: None,
+            verified_source: None,
+            metrics: Some(metrics),
+        };
 
     Ok((resp, correction))
 }

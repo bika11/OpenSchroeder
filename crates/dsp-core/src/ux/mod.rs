@@ -129,7 +129,7 @@ pub struct SoundScoreCard {
     pub quick_win: QuickWin,
 }
 
-fn band_mae_db(freqs: &[f64], err: &[f64], f_lo: f64, f_hi: f64) -> f64 {
+fn band_mae_db(freqs: &[f64], err: &[f64], f_lo: f64, f_hi: f64) -> Option<f64> {
     let mut sum = 0.0;
     let mut cnt = 0usize;
     for (&f, &e) in freqs.iter().zip(err.iter()) {
@@ -139,9 +139,9 @@ fn band_mae_db(freqs: &[f64], err: &[f64], f_lo: f64, f_hi: f64) -> f64 {
         }
     }
     if cnt == 0 {
-        0.0
+        None
     } else {
-        sum / cnt as f64
+        Some(sum / cnt as f64)
     }
 }
 
@@ -179,9 +179,15 @@ pub fn compute_sound_score(
     let vocal_mae = band_mae_db(freqs_hz, &raw_err, 250.0, 3500.0);
     let treble_mae = band_mae_db(freqs_hz, &raw_err, 3500.0, 16000.0);
 
-    let bass = mae_to_bar(bass_mae);
-    let vocals = mae_to_bar(vocal_mae);
-    let balance = mae_to_bar(0.5 * (bass_mae + treble_mae));
+    let bass = bass_mae.map(mae_to_bar).unwrap_or(0.0);
+    let vocals = vocal_mae.map(mae_to_bar).unwrap_or(0.0);
+    let treble = treble_mae.map(mae_to_bar).unwrap_or(0.0);
+    let balance = match (bass_mae, treble_mae) {
+        (Some(b), Some(t)) => mae_to_bar(0.5 * (b + t)),
+        (Some(b), None) => mae_to_bar(b),
+        (None, Some(t)) => mae_to_bar(t),
+        (None, None) => 0.0,
+    };
 
     // Clarity tracks absence of sharp local swings between adjacent bins
     let mut diff_sum = 0.0;
@@ -199,9 +205,33 @@ pub fn compute_sound_score(
     };
     let clarity = (100.0 - 22.0 * swing).clamp(0.0, 100.0);
 
-    let score = (0.35 * bass + 0.30 * vocals + 0.20 * balance + 0.15 * clarity).clamp(0.0, 100.0);
+    // Weight only bands that actually contain measured bins so unmeasured bass never scores 100.
+    let mut w_sum = 0.0;
+    let mut acc = 0.0;
+    if bass_mae.is_some() {
+        acc += 0.35 * bass;
+        w_sum += 0.35;
+    }
+    if vocal_mae.is_some() {
+        acc += 0.30 * vocals;
+        w_sum += 0.30;
+    }
+    if bass_mae.is_some() || treble_mae.is_some() {
+        acc += 0.20 * balance;
+        w_sum += 0.20;
+    }
+    if diff_cnt > 0 {
+        acc += 0.15 * clarity;
+        w_sum += 0.15;
+    }
+    let score = if w_sum > 0.0 {
+        (acc / w_sum).clamp(0.0, 100.0)
+    } else {
+        0.0
+    };
+    let _ = treble;
 
-    let quick_win = if bass <= vocals && bass <= balance && bass <= clarity {
+    let quick_win = if bass_mae.is_some() && bass <= vocals && bass <= balance && bass <= clarity {
         let bass_bias = mean_err_band(freqs_hz, &raw_err, 35.0, 150.0);
         if bass_bias > 2.0 {
             QuickWin {
@@ -423,5 +453,21 @@ mod tests {
             .collect();
         let plan_flip = solve_analog_knobs(&freqs, &null_xover, &target).unwrap();
         assert_eq!(plan_flip.sub_phase_deg, 180);
+    }
+
+    #[test]
+    fn partial_band_does_not_award_fake_100_bass() {
+        let freqs: Vec<f64> = (0..64)
+            .map(|i| 260.0 * (16000.0_f64 / 260.0).powf(i as f64 / 63.0))
+            .collect();
+        let target = vec![0.0; freqs.len()];
+        let measured = vec![0.0; freqs.len()];
+        let card = compute_sound_score(&freqs, &measured, &target).unwrap();
+        assert_eq!(
+            card.bars.bass, 0.0,
+            "unmeasured bass below 260 Hz must report 0.0, not fake 100.0"
+        );
+        assert!(card.bars.vocals > 99.0);
+        assert!(card.score > 99.0);
     }
 }
