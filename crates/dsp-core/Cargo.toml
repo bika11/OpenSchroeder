@@ -16,4 +16,3 @@ nalgebra.workspace = true
 clarabel.workspace = true
 rand.workspace = true
 ebur128.workspace = true
-ringbuf.workspace = true

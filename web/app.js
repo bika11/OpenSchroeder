@@ -1,3 +1,5 @@
+import { RoomDollhouse3D } from "./dollhouse3d.js";
+
 const state = {
   scan: null,
   compareMode: "before",
@@ -8,6 +10,10 @@ const state = {
   treatmentPlan: null,
   activeExportFormat: "pipewire",
   activeExportArtifact: null,
+  activeStem: "walking_bass",
+  audioEl: null,
+  dollhouse: null,
+  ghostSpeaker: null,
   ws: null,
 };
 
@@ -313,6 +319,17 @@ async function refreshModalHeatmap() {
 }
 
 function drawModalHeatmap(data) {
+  if (!state.dollhouse && $("dollhouse3dCanvas")) {
+    state.dollhouse = new RoomDollhouse3D($("dollhouse3dCanvas"));
+  }
+  if (state.dollhouse) {
+    state.dollhouse.setState({
+      heatmap: data,
+      micPos: state.scan ? state.scan.room.mic : [data.lx * 0.67, data.ly * 0.34, 1.05],
+      ghostSpeaker: state.ghostSpeaker,
+      reflections: state.scan ? state.scan.early_reflections : [],
+    });
+  }
   const canvas = $("modalHeatmapCanvas");
   const ctx = canvas.getContext("2d");
   const W = canvas.width;
@@ -415,6 +432,10 @@ async function proposePlacementMove() {
     $("placementCoord").textContent = `Target: (${resp.next_x.toFixed(2)} m, ${resp.next_y.toFixed(2)} m)`;
     $("placementDetail").textContent = `${resp.move_instruction} EI: ${resp.expected_improvement.toFixed(2)}`;
     updateMagicArrow(resp.delta_x_cm, resp.delta_y_cm);
+    state.ghostSpeaker = { x: resp.next_x, y: resp.next_y };
+    if (state.dollhouse) {
+      state.dollhouse.setState({ ghostSpeaker: state.ghostSpeaker });
+    }
 
     const ul = $("placementHistory");
     const li = document.createElement("li");
@@ -695,17 +716,44 @@ function initEvents() {
     $("btnCompareBefore").classList.add("is-active");
     $("btnCompareAfter").classList.remove("is-active");
     renderSoundScore();
+    if (state.audioEl && !state.audioEl.paused) playActiveStem();
   });
   $("btnCompareAfter").addEventListener("click", () => {
     state.compareMode = "after";
     $("btnCompareAfter").classList.add("is-active");
     $("btnCompareBefore").classList.remove("is-active");
     renderSoundScore();
+    if (state.audioEl && !state.audioEl.paused) playActiveStem();
   });
 
   $("btnTasteA").addEventListener("click", () => fetchNextPreference("a"));
   $("btnTasteTie").addEventListener("click", () => fetchNextPreference("tie"));
   $("btnTasteB").addEventListener("click", () => fetchNextPreference("b"));
+  $("btnListenTasteA").addEventListener("click", () => playTasteVariant("taste_a"));
+  $("btnListenTasteB").addEventListener("click", () => playTasteVariant("taste_b"));
+
+  document.querySelectorAll("#stemPicker .chip-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.activeStem = btn.dataset.stem;
+      document.querySelectorAll("#stemPicker .chip-btn").forEach((b) => {
+        b.classList.toggle("is-active", b.dataset.stem === state.activeStem);
+      });
+      if (state.audioEl && !state.audioEl.paused) playActiveStem();
+    });
+  });
+  $("btnStemPlay").addEventListener("click", playActiveStem);
+  $("btnStemStop").addEventListener("click", stopStemAudio);
+
+  $("btnBrowserMic").addEventListener("click", recordBrowserMic);
+  $("btnMusicTune").addEventListener("click", runMusicTune);
+
+  $("btnPwApply").addEventListener("click", applyPipeWire);
+  $("btnPwBypass").addEventListener("click", bypassPipeWire);
+  if ($("btnDollhouseReset")) {
+    $("btnDollhouseReset").addEventListener("click", () => {
+      if (state.dollhouse) state.dollhouse.resetView();
+    });
+  }
 
   $("btnMagicDownload").addEventListener("click", async () => {
     const fmt = $("magicExportSelect").value;
@@ -767,8 +815,207 @@ function initEvents() {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Sprint 1: Musical Audition Player, Browser Mic, Music Tune & PipeWire Apply
+// ---------------------------------------------------------------------------
+function ensureAudioEl() {
+  if (!state.audioEl) {
+    state.audioEl = new Audio();
+    state.audioEl.loop = true;
+    state.audioEl.crossOrigin = "anonymous";
+  }
+  return state.audioEl;
+}
+
+function playActiveStem() {
+  const el = ensureAudioEl();
+  const variant = state.compareMode === "after" ? "after" : "before";
+  el.src = `/api/audio/stem/${encodeURIComponent(state.activeStem)}?variant=${variant}&t=${Date.now()}`;
+  $("stemStatus").textContent = variant === "after" ? "Playing After" : "Playing Before";
+  el.play().catch((err) => {
+    $("stemStatus").textContent = "Tap play to start audio";
+    console.warn("Audio play blocked:", err);
+  });
+}
+
+function playTasteVariant(variant) {
+  const el = ensureAudioEl();
+  const params = state.currentPair
+    ? variant === "taste_a"
+      ? state.currentPair.a
+      : state.currentPair.b
+    : { bass_db: 3.5, tilt_db_oct: -0.8, voice_db: 0.0 };
+  const q = new URLSearchParams({
+    variant,
+    bass_db: String(params.bass_db),
+    tilt_db_oct: String(params.tilt_db_oct),
+    voice_db: String(params.voice_db),
+    t: String(Date.now()),
+  });
+  el.loop = false;
+  el.src = `/api/audio/stem/walking_bass?${q.toString()}`;
+  $("stemStatus").textContent = variant === "taste_a" ? "Playing Option A" : "Playing Option B";
+  el.play().catch(() => {});
+}
+
+function stopStemAudio() {
+  if (state.audioEl) {
+    state.audioEl.pause();
+    state.audioEl.currentTime = 0;
+  }
+  $("stemStatus").textContent = "Stopped";
+}
+
+async function recordBrowserMic() {
+  const note = $("browserMicNote");
+  const btn = $("btnBrowserMic");
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    note.textContent = "Mic access needs HTTPS or localhost.";
+    return;
+  }
+  btn.disabled = true;
+  note.textContent = "Requesting mic access...";
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+      },
+    });
+    const track = stream.getAudioTracks()[0];
+    const settings = track.getSettings ? track.getSettings() : {};
+    const voiceDspDisabled =
+      settings.echoCancellation === false ||
+      settings.noiseSuppression === false ||
+      settings.autoGainControl === false;
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const ctx = new AudioCtx();
+    const src = ctx.createMediaStreamSource(stream);
+    const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const chunks = [];
+    let total = 0;
+    const targetSamples = Math.round(ctx.sampleRate * 4.0);
+
+    note.textContent = "Listening for 4 seconds — wave gently near your seat!";
+    $("captureStatus").textContent = "Listening from this device...";
+
+    await new Promise((resolve) => {
+      proc.onaudioprocess = (ev) => {
+        const ch = ev.inputBuffer.getChannelData(0);
+        chunks.push(new Float32Array(ch));
+        total += ch.length;
+        const pct = Math.min(100, Math.round((total / targetSamples) * 100));
+        $("capturePct").textContent = `${pct}%`;
+        $("captureRingArc").style.strokeDashoffset = (RING_CIRC * (1 - pct / 100)).toFixed(2);
+        if (total >= targetSamples) resolve();
+      };
+      src.connect(proc);
+      proc.connect(ctx.destination);
+    });
+
+    proc.disconnect();
+    src.disconnect();
+    stream.getTracks().forEach((t) => t.stop());
+    const sr = ctx.sampleRate;
+    await ctx.close();
+
+    const merged = new Float32Array(total);
+    let off = 0;
+    for (const c of chunks) {
+      merged.set(c, off);
+      off += c.length;
+    }
+
+    note.textContent = "Analyzing your room...";
+    const resp = await postJson("/api/live/analyze-pcm", {
+      sample_rate: sr,
+      mode: "mmm",
+      pcm_mic: Array.from(merged),
+      voice_dsp_disabled: voiceDspDisabled,
+    });
+    state.scan = state.scan || { room: { lx: 4.8, ly: 6.0, lz: 2.7, speaker: [1.14, 1.15, 1.05], mic: [3.22, 2.05, 1.05] }, magic: {}, early_reflections: [], sbir_notches: [], grade: { early_reflections: [] } };
+    state.scan.magic = {
+      sound_score: resp.sound_score,
+      sound_score_after: resp.sound_score_after,
+      analog_knobs: { summary: resp.analog_knobs_summary },
+      jargon_clean: resp.jargon_clean,
+      jargon_hits: [],
+    };
+    state.scan.freqs_hz = resp.freqs_hz;
+    state.scan.mag_db = resp.mag_db;
+    state.scan.target_db = resp.target_db;
+    state.scan.corrected_db = resp.corrected_db;
+    state.scan.bark_quarantined_frames = resp.frames_quarantined;
+    renderSoundScore();
+    $("captureStatus").textContent = "Device mic scan complete!";
+    note.textContent = resp.warnings.length
+      ? resp.warnings[0]
+      : `Heard ${resp.frames_kept} clean frames (${resp.frames_quarantined} skipped).`;
+  } catch (err) {
+    note.textContent = "Could not access microphone — check browser permissions.";
+    console.warn(err);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function runMusicTune() {
+  const btn = $("btnMusicTune");
+  btn.disabled = true;
+  $("musicLockRow").style.display = "flex";
+  $("browserMicNote").textContent = "Listening to music balance...";
+  try {
+    const resp = await postJson("/api/live/music-tune", { duration_s: 3.0 });
+    $("lockBass").classList.toggle("is-locked", resp.bass_locked);
+    $("lockVocals").classList.toggle("is-locked", resp.vocals_locked);
+    $("lockTreble").classList.toggle("is-locked", resp.treble_locked);
+    $("browserMicNote").textContent = resp.status_text;
+    if ($("proMusicCohOut")) {
+      $("proMusicCohOut").textContent = `${resp.mean_coherence.toFixed(2)} (${resp.valid_pct.toFixed(0)}% valid)`;
+    }
+  } catch (err) {
+    $("browserMicNote").textContent = "Play music or switch to the 15-Second Scan.";
+    console.warn(err);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function refreshPipeWireStatus() {
+  try {
+    const res = await fetch("/api/pipewire/status");
+    const st = await res.json();
+    const label = st.applied ? `Active (${st.band_count} bands)` : "Off";
+    if ($("pwStatusPill")) $("pwStatusPill").textContent = label;
+    if ($("proPwStatusOut")) $("proPwStatusOut").textContent = label;
+  } catch (_) {}
+}
+
+async function applyPipeWire() {
+  try {
+    const st = await postJson("/api/pipewire/apply", {});
+    $("magicExportFeedback").textContent = st.message;
+    refreshPipeWireStatus();
+  } catch (err) {
+    $("magicExportFeedback").textContent = "Could not apply Linux audio profile.";
+  }
+}
+
+async function bypassPipeWire() {
+  try {
+    const st = await postJson("/api/pipewire/bypass", {});
+    $("magicExportFeedback").textContent = st.message;
+    refreshPipeWireStatus();
+  } catch (err) {
+    $("magicExportFeedback").textContent = "Could not turn off Linux audio profile.";
+  }
+}
+
 initTabs();
 initEvents();
 checkHealth();
+refreshPipeWireStatus();
 runQuickScanSilently();
 fetchNextPreference();

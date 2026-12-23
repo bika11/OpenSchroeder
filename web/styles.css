@@ -1210,3 +1210,35 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* Sprint 1: Audition player, music lock pills & responsive 3D dollhouse */
+.music-lock-row {
+  display: flex;
+  gap: 8px;
+  justify-content: center;
+  margin-top: 8px;
+}
+.lock-pill {
+  font-size: 0.74rem;
+  font-weight: 600;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  background: rgba(255, 255, 255, 0.04);
+}
+.lock-pill.is-locked {
+  color: #0b0e13;
+  background: var(--teal);
+  border-color: var(--teal);
+}
+.audition-card {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+}
+@media (max-width: 860px) {
+  .canvas-frame--heatmap {
+    grid-template-columns: 1fr !important;
+  }
+}

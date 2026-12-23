@@ -20,6 +20,7 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 
 mod dsp_api;
+mod live_api;
 
 use dsp_api::{
     compute_drc_pareto, compute_modal_heatmap, compute_placement_step, compute_preference_next,
@@ -322,10 +323,28 @@ pub fn build_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/api/preference/next", post(api_preference_next))
         .route("/api/treatment/plan", post(api_treatment_plan))
         .route("/api/export", post(api_export))
+        .route("/api/audio/stem/:name", get(live_api::api_audio_stem))
+        .route("/api/live/capture-sweep", post(live_api::api_live_capture_sweep))
+        .route("/api/live/analyze-pcm", post(live_api::api_live_analyze_pcm))
+        .route("/api/live/music-tune", post(live_api::api_live_music_tune))
+        .route("/api/pipewire/status", get(live_api::api_pipewire_status))
+        .route("/api/pipewire/apply", post(live_api::api_pipewire_apply))
+        .route("/api/pipewire/bypass", post(live_api::api_pipewire_bypass))
         .route("/ws/live", get(ws_live))
         .fallback_service(serve_dir)
         .layer(CorsLayer::permissive())
         .with_state(state)
+}
+
+fn detect_lan_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_ipv4() && !ip.is_loopback() {
+        Some(ip.to_string())
+    } else {
+        None
+    }
 }
 
 #[tokio::main]
@@ -339,11 +358,16 @@ async fn main() {
     let app = build_router(state, cli.web_dir.clone());
 
     println!(
-        "OpenSchroeder server listening on http://{} (backend={:?}, web_dir={})",
-        addr,
+        "OpenSchroeder PWA ready -> http://127.0.0.1:{} (backend={:?}, web_dir={})",
+        cli.port,
         cli.audio_backend,
         cli.web_dir.display()
     );
+    if cli.host == "0.0.0.0" {
+        if let Some(lan_ip) = detect_lan_ipv4() {
+            println!("  Phone / LAN Wi-Fi URL -> http://{}:{}", lan_ip, cli.port);
+        }
+    }
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -530,5 +554,97 @@ mod tests {
         )
         .expect("export all should succeed");
         assert_eq!(all.artifacts.len(), 8);
+    }
+
+    #[tokio::test]
+    async fn live_stem_pcm_music_and_pipewire_endpoints_work() {
+        use axum::extract::{Path, Query, State};
+
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+
+        // 1. Musical audition stem WAV endpoint (before & after)
+        for variant in ["before", "after", "taste_a", "taste_b"] {
+            let res = live_api::api_audio_stem(
+                State(state.clone()),
+                Path("walking_bass".to_string()),
+                Query(live_api::StemQuery {
+                    variant: variant.to_string(),
+                    bass_db: Some(4.0),
+                    tilt_db_oct: Some(-0.8),
+                    voice_db: Some(0.0),
+                }),
+            )
+            .await
+            .expect("stem endpoint should succeed");
+            assert_eq!(res.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(res.into_body(), 10 * 1024 * 1024)
+                .await
+                .unwrap();
+            assert_eq!(&bytes[0..4], b"RIFF");
+            assert_eq!(&bytes[8..12], b"WAVE");
+        }
+
+        // 2. Wireless browser mic PCM analysis
+        let pcm_mic: Vec<f32> = (0..16384)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                0.08 * (2.0 * std::f32::consts::PI * 95.0 * t).sin()
+                    + 0.05 * (2.0 * std::f32::consts::PI * 620.0 * t).sin()
+                    + 0.03 * (2.0 * std::f32::consts::PI * 2400.0 * t).sin()
+            })
+            .collect();
+        let pcm_resp = live_api::api_live_analyze_pcm(
+            State(state.clone()),
+            Json(live_api::AnalyzePcmRequest {
+                sample_rate: 48_000,
+                mode: "mmm".to_string(),
+                pcm_mic,
+                pcm_ref: None,
+                voice_dsp_disabled: true,
+            }),
+        )
+        .await
+        .expect("analyze_pcm should succeed")
+        .0;
+        assert!(pcm_resp.jargon_clean);
+        assert!(!pcm_resp.freqs_hz.is_empty());
+
+        // 3. Music tune virtual endpoint
+        let mt = live_api::api_live_music_tune(
+            State(state.clone()),
+            Json(live_api::MusicTuneRequest {
+                mode: Some("virtual".to_string()),
+                duration_s: 2.0,
+            }),
+        )
+        .await
+        .expect("music tune should succeed")
+        .0;
+        assert_eq!(mt.mode_used, "virtual");
+        assert!(!mt.freqs_hz.is_empty());
+
+        // 4. Temp-dir PipeWire apply -> status -> bypass
+        let tmp = std::env::temp_dir().join(format!(
+            "openschroeder_srv_pw_{}",
+            std::process::id()
+        ));
+        let pw_dir = tmp.join("pw");
+        let data_dir = tmp.join("data");
+        std::env::set_var("OPENSCHROEDER_PW_CONFIG_DIR", &pw_dir);
+        std::env::set_var("OPENSCHROEDER_DATA_DIR", &data_dir);
+        let applied = live_api::api_pipewire_apply(State(state.clone()))
+            .await
+            .expect("pipewire apply should succeed")
+            .0;
+        assert!(applied.applied);
+        assert!(live_api::api_pipewire_status().await.0.applied);
+        let bypassed = live_api::api_pipewire_bypass()
+            .await
+            .expect("pipewire bypass should succeed")
+            .0;
+        assert!(!bypassed.applied);
+        std::env::remove_var("OPENSCHROEDER_PW_CONFIG_DIR");
+        std::env::remove_var("OPENSCHROEDER_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

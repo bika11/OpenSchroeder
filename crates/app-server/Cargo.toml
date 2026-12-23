@@ -11,7 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 openschroeder-core.workspace = true
-openschroeder-bundle.workspace = true
 openschroeder-virtual-rig.workspace = true
 openschroeder-io.workspace = true
 axum.workspace = true

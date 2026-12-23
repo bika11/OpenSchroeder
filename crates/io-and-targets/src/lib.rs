@@ -4,6 +4,8 @@
 
 pub mod audio;
 pub mod exporters;
+pub mod live;
+pub mod pipewire_apply;
 
 pub use audio::{
     list_audio_devices, rt_howling_interlock_step, rt_sanitize_clamp_and_meter, AudioBackend,
@@ -13,6 +15,11 @@ pub use exporters::{
     biquad_to_sos, export_all_targets, write_fir_wav_f32, CamillaDspExporter, EasyEffectsExporter,
     EqualizerApoExporter, MiniDspBiquadsExporter, PipeWireFilterChainExporter,
     PowerampJsonExporter, WaveletGraphicEqExporter, WiimPeqJsonExporter,
+};
+pub use live::{capture_pipewire_monitor_pair, run_cpal_duplex_capture, LiveCaptureBuffer};
+pub use pipewire_apply::{
+    apply_pipewire_correction, bypass_pipewire_correction, pipewire_correction_status,
+    PipeWireApplyStatus,
 };
 
 #[cfg(test)]
@@ -284,5 +291,99 @@ mod tests {
         assert!(snr_db > 120.0, "FIR WAV SNR {snr_db:.2} dB must exceed 120 dB");
 
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn pipewire_apply_status_and_bypass_roundtrip_in_temp_dir() {
+        struct EnvGuard {
+            base: PathBuf,
+            old_pw: Option<std::ffi::OsString>,
+            old_data: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                match &self.old_pw {
+                    Some(v) => std::env::set_var("OPENSCHROEDER_PW_CONFIG_DIR", v),
+                    None => std::env::remove_var("OPENSCHROEDER_PW_CONFIG_DIR"),
+                }
+                match &self.old_data {
+                    Some(v) => std::env::set_var("OPENSCHROEDER_DATA_DIR", v),
+                    None => std::env::remove_var("OPENSCHROEDER_DATA_DIR"),
+                }
+                let _ = fs::remove_dir_all(&self.base);
+            }
+        }
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "openschroeder_pw_apply_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let pw_dir = base.join("pipewire.conf.d");
+        let data_dir = base.join("data");
+
+        let _guard = EnvGuard {
+            base: base.clone(),
+            old_pw: std::env::var_os("OPENSCHROEDER_PW_CONFIG_DIR"),
+            old_data: std::env::var_os("OPENSCHROEDER_DATA_DIR"),
+        };
+
+        std::env::set_var("OPENSCHROEDER_PW_CONFIG_DIR", &pw_dir);
+        std::env::set_var("OPENSCHROEDER_DATA_DIR", &data_dir);
+
+        let corr = sample_correction(false);
+        let applied = apply_pipewire_correction(&corr).unwrap();
+        assert!(applied.applied);
+        assert_eq!(applied.band_count, 3);
+        assert!((applied.preamp_db - (-3.5)).abs() < 1e-6);
+
+        let conf = fs::read_to_string(&applied.conf_path).unwrap();
+        assert!(conf.contains("libpipewire-module-parametric-equalizer"));
+        assert!(conf.contains("equalizer.filepath"));
+        assert!(conf.contains("openschroeder_eq.txt"));
+        assert!(conf.contains("effect_input.openschroeder"));
+        assert!(conf.contains("effect_output.openschroeder"));
+
+        let eq = fs::read_to_string(&applied.eq_path).unwrap();
+        assert!(eq.contains("Preamp: -3.50 dB"));
+        assert!(eq.contains("Filter 1: ON PK Fc 66.00 Hz Gain -4.20 dB Q 5.100"));
+
+        let status = pipewire_correction_status();
+        assert!(status.applied);
+        assert_eq!(status.conf_path, applied.conf_path);
+        assert_eq!(status.eq_path, applied.eq_path);
+        assert_eq!(status.band_count, 3);
+        assert!((status.preamp_db - (-3.5)).abs() < 1e-6);
+
+        let bypassed = bypass_pipewire_correction().unwrap();
+        assert!(!bypassed.applied);
+        assert!(!PathBuf::from(&bypassed.conf_path).exists());
+
+        let status_after = pipewire_correction_status();
+        assert!(!status_after.applied);
+
+        // Second bypass must be cleanly idempotent.
+        let bypassed_again = bypass_pipewire_correction().unwrap();
+        assert!(!bypassed_again.applied);
+    }
+
+    #[test]
+    fn cpal_duplex_capture_rejects_nonexistent_device_gracefully() {
+        let probe = vec![0.0_f32; 256];
+        let err = run_cpal_duplex_capture(
+            &probe,
+            48_000,
+            Some("__openschroeder_nonexistent_device_xyz__"),
+            None,
+        )
+        .expect_err("nonexistent device must fail with DeviceUnavailable");
+
+        assert!(
+            matches!(err, IoError::DeviceUnavailable(_)),
+            "expected IoError::DeviceUnavailable, got {err:?}"
+        );
     }
 }

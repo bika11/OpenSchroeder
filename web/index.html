@@ -109,9 +109,23 @@
             </div>
           </div>
 
-          <button class="btn-primary btn-scan" id="btnVelvetScan" type="button">
-            ✨ 15-Second Velvet Scan
-          </button>
+          <div class="btn-row" style="justify-content:center; flex-wrap:wrap; width:100%;">
+            <button class="btn-primary btn-scan" id="btnVelvetScan" type="button">
+              ✨ 15-Second Velvet Scan
+            </button>
+            <button class="btn-ghost" id="btnBrowserMic" type="button">
+              🎙️ Use This Device's Mic
+            </button>
+            <button class="btn-ghost" id="btnMusicTune" type="button">
+              🎵 Tune With Music
+            </button>
+          </div>
+          <div class="music-lock-row" id="musicLockRow" style="display:none;">
+            <span class="lock-pill" id="lockBass">Bass</span>
+            <span class="lock-pill" id="lockVocals">Vocals</span>
+            <span class="lock-pill" id="lockTreble">Sparkle</span>
+          </div>
+          <div class="muted-small" id="browserMicNote" style="min-height:1.1em; text-align:center;"></div>
 
           <label class="toggle-chip" for="toggleDogBark">
             <input type="checkbox" id="toggleDogBark" checked />
@@ -187,6 +201,29 @@
               <span class="choice-meta" id="tasteBMeta">Option B</span>
             </button>
           </div>
+          <div class="btn-row" style="margin-top:10px; justify-content:space-between;">
+            <button class="btn-ghost btn-sm" id="btnListenTasteA" type="button">▶ Listen A</button>
+            <button class="btn-ghost btn-sm" id="btnListenTasteB" type="button">▶ Listen B</button>
+          </div>
+        </article>
+
+        <!-- Hear the Difference Audition Player -->
+        <article class="glass-card audition-card">
+          <div class="card-eyebrow">Hear the Difference</div>
+          <p class="export-mini-text">
+            Play short musical checks at matched volume and flip Before / After anytime.
+          </p>
+          <div class="export-tabs" id="stemPicker" style="margin-bottom:10px;">
+            <button class="chip-btn is-active" data-stem="walking_bass" type="button">Walking Bass</button>
+            <button class="chip-btn" data-stem="center_vocal" type="button">Center Singer</button>
+            <button class="chip-btn" data-stem="crisp_claps" type="button">Crisp Claps</button>
+            <button class="chip-btn" data-stem="stage_arc" type="button">3D Stage Arc</button>
+          </div>
+          <div class="btn-row">
+            <button class="btn-primary" id="btnStemPlay" type="button">▶ Play Track</button>
+            <button class="btn-ghost" id="btnStemStop" type="button">■ Stop</button>
+            <span class="muted-small" id="stemStatus">Ready</span>
+          </div>
         </article>
 
         <!-- 1-Tap Setup Export -->
@@ -211,6 +248,11 @@
             </button>
           </div>
           <div class="export-feedback" id="magicExportFeedback"></div>
+          <div class="btn-row" style="margin-top:10px; align-items:center;">
+            <button class="btn-ghost btn-sm" id="btnPwApply" type="button">Apply to Linux Audio</button>
+            <button class="btn-ghost btn-sm" id="btnPwBypass" type="button">Turn Off</button>
+            <span class="muted-small" id="pwStatusPill">Checking...</span>
+          </div>
         </article>
       </div>
     </section>
@@ -225,13 +267,17 @@
           <div class="card-head-row">
             <div>
               <div class="card-eyebrow">Bass Modal Scrubber (20–250 Hz)</div>
-              <h2 class="card-title">Live 24×24 Ear-Height Pressure Map</h2>
+              <h2 class="card-title">Interactive 3D Room Dollhouse &amp; Pressure Map</h2>
             </div>
-            <div class="freq-readout"><span id="modalFreqReadout">68</span> Hz</div>
+            <div class="btn-row" style="align-items:center;">
+              <button class="btn-ghost btn-sm" id="btnDollhouseReset" type="button">Reset View</button>
+              <div class="freq-readout"><span id="modalFreqReadout">68</span> Hz</div>
+            </div>
           </div>
 
-          <div class="canvas-frame canvas-frame--heatmap">
-            <canvas id="modalHeatmapCanvas" width="600" height="440"></canvas>
+          <div class="canvas-frame canvas-frame--heatmap" style="display:grid; grid-template-columns:1.25fr 1fr; gap:10px; align-items:stretch;">
+            <canvas id="dollhouse3dCanvas" width="560" height="380" style="width:100%; height:100%; border-radius:12px;"></canvas>
+            <canvas id="modalHeatmapCanvas" width="420" height="380" style="width:100%; height:100%; border-radius:12px;"></canvas>
             <div class="heatmap-legend">
               <span>Null</span>
               <div class="legend-bar"></div>
@@ -401,6 +447,8 @@
             <div class="diag-item"><span>Preamp / Headroom</span><strong id="proPreampOut">—</strong></div>
             <div class="diag-item"><span>Schroeder Freq</span><strong id="proSchroederOut">—</strong></div>
             <div class="diag-item"><span>GRADE C50 / C80</span><strong id="proGradeClarityOut">—</strong></div>
+            <div class="diag-item"><span>Music Coherence</span><strong id="proMusicCohOut">—</strong></div>
+            <div class="diag-item"><span>PipeWire Filter</span><strong id="proPwStatusOut">—</strong></div>
           </div>
 
           <div class="rattle-box" id="proRattleBox">

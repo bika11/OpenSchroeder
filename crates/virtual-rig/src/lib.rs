@@ -242,6 +242,24 @@ struct BiquadState {
 }
 
 impl BiquadState {
+    fn bandpass(fs: f64, f0: f64, q: f64) -> Self {
+        let fc = f0.clamp(20.0, 0.45 * fs);
+        let qv = q.max(0.2);
+        let w0 = 2.0 * PI * fc / fs;
+        let cos_w = w0.cos();
+        let alpha = w0.sin() / (2.0 * qv);
+        let a0 = 1.0 + alpha;
+        Self {
+            b0: alpha / a0,
+            b1: 0.0,
+            b2: -alpha / a0,
+            a1: (-2.0 * cos_w) / a0,
+            a2: (1.0 - alpha) / a0,
+            z1: 0.0,
+            z2: 0.0,
+        }
+    }
+
     fn highpass(fs: f64, f0: f64, q: f64) -> Self {
         let w0 = 2.0 * PI * f0 / fs;
         let cos_w = w0.cos();
@@ -309,7 +327,12 @@ pub struct AcousticPlant {
     rattle_trigger_buf: Vec<f64>,
     rattle_write_idx: usize,
     rattle_phase: f64,
-    rattle_env: f64,
+    rattle_bp: BiquadState,
+    rattle_bp_env: f64,
+    rattle_bb_env: f64,
+    rattle_active_samples: usize,
+    rattle_total_samples: usize,
+    rattle_cooldown: usize,
 
     phone_hp: BiquadState,
     phone_hs: BiquadState,
@@ -342,6 +365,8 @@ impl AcousticPlant {
             .map(|r| ((r.lag_ms.max(0.0) * fs) / 1000.0).round() as usize)
             .unwrap_or(0);
         let rattle_buf_len = (rattle_delay_samples + 16).max(256);
+        let rattle_freq = config.bsr_rattle.map(|r| r.freq_hz).unwrap_or(68.0);
+        let rattle_total_samples = ((0.048 * fs).round() as usize).max(64);
 
         Self {
             speaker_pos: 0,
@@ -356,7 +381,12 @@ impl AcousticPlant {
             rattle_trigger_buf: vec![0.0; rattle_buf_len],
             rattle_write_idx: 0,
             rattle_phase: 0.0,
-            rattle_env: 0.0,
+            rattle_bp: BiquadState::bandpass(fs, rattle_freq, 4.5),
+            rattle_bp_env: 0.0,
+            rattle_bb_env: 0.0,
+            rattle_active_samples: 0,
+            rattle_total_samples,
+            rattle_cooldown: 0,
             phone_hp: BiquadState::highpass(fs, 150.0, 0.7071),
             phone_hs: BiquadState::highshelf(fs, 7500.0, -4.5, 0.7071),
             last_feedback_sample: 0.0,
@@ -452,7 +482,11 @@ impl AcousticPlant {
         self.rattle_trigger_buf.fill(0.0);
         self.rattle_write_idx = 0;
         self.rattle_phase = 0.0;
-        self.rattle_env = 0.0;
+        self.rattle_bp.reset();
+        self.rattle_bp_env = 0.0;
+        self.rattle_bb_env = 0.0;
+        self.rattle_active_samples = 0;
+        self.rattle_cooldown = 0;
         self.phone_hp.reset();
         self.phone_hs.reset();
         self.last_feedback_sample = 0.0;
@@ -513,7 +547,7 @@ impl AcousticPlant {
         let x3 = x2 * spk_colored;
         let nonlinear = spk_colored + self.config.a2 * x2 + self.config.a3 * x3;
 
-        // 4. Optional BSR rattle burst delayed by lag_ms.
+        // 4. Optional BSR resonant contact-chatter rattle burst delayed by lag_ms.
         let rattle = if let Some(r) = self.config.bsr_rattle {
             let fs = self.config.sample_rate.max(8_000) as f64;
             let lag_samples = ((r.lag_ms.max(0.0) * fs) / 1000.0)
@@ -521,20 +555,60 @@ impl AcousticPlant {
                 .min((self.rattle_trigger_buf.len() - 1) as f64) as usize;
             let buf_len = self.rattle_trigger_buf.len();
             let read_idx = (self.rattle_write_idx + buf_len - lag_samples) % buf_len;
-            let trig = self.rattle_trigger_buf[read_idx];
-            self.rattle_trigger_buf[self.rattle_write_idx] = spk_colored.abs();
+            let trig_sig = self.rattle_trigger_buf[read_idx];
+            self.rattle_trigger_buf[self.rattle_write_idx] = spk_colored;
             self.rattle_write_idx = (self.rattle_write_idx + 1) % buf_len;
 
-            if trig > 0.15 {
-                self.rattle_env = self.rattle_env.max(trig * r.amplitude);
+            // Bandpass resonator tuned at r.freq_hz detects excitation near the rattle mode.
+            let bp = self.rattle_bp.tick(trig_sig).abs();
+            let bb = trig_sig.abs();
+            let prev_bb_env = self.rattle_bb_env;
+            let att = 1.0 - (-1.0 / (0.004 * fs)).exp();
+            let rel = 1.0 - (-1.0 / (0.020 * fs)).exp();
+            self.rattle_bp_env +=
+                (if bp > self.rattle_bp_env { att } else { rel }) * (bp - self.rattle_bp_env);
+            let att_bb = 1.0 - (-1.0 / (0.015 * fs)).exp();
+            self.rattle_bb_env +=
+                (if bb > self.rattle_bb_env { att_bb } else { rel }) * (bb - self.rattle_bb_env);
+
+            if self.rattle_cooldown > 0 {
+                self.rattle_cooldown -= 1;
+            }
+            let res_hit =
+                self.rattle_bb_env > 0.08 && self.rattle_bp_env > 0.52 * self.rattle_bb_env;
+            let imp_hit = prev_bb_env < 0.08 && bb > 0.35;
+            if self.rattle_cooldown == 0 && (res_hit || imp_hit) {
+                self.rattle_active_samples = self.rattle_total_samples;
+                self.rattle_phase = 0.0;
+                self.rattle_cooldown = (0.250 * fs).round() as usize;
+            }
+
+            if self.rattle_active_samples > 0 {
+                let elapsed = (self.rattle_total_samples - self.rattle_active_samples) as f64;
+                let total = self.rattle_total_samples.max(1) as f64;
+                let burst_win = (PI * elapsed / total).sin().powf(0.35);
+                self.rattle_active_samples -= 1;
+
+                // Sharp periodic contact impulses spaced strictly at 1 / r.freq_hz
+                // modulating high-order harmonics (14..=24) that pass Klippel/Seidel HPF.
+                let cyc = (self.rattle_phase / (2.0 * PI)).rem_euclid(1.0);
+                let sigma = (0.00075 * r.freq_hz).clamp(0.025, 0.10);
+                let d = (cyc - 0.5) / sigma;
+                let pulse = (-0.5 * d * d).exp();
+                let mut carrier = 0.0_f64;
+                for k in 14_u32..=24 {
+                    carrier += (k as f64 * (self.rattle_phase - PI)).cos();
+                }
+                carrier /= 11.0;
+
+                self.rattle_phase += 2.0 * PI * r.freq_hz / fs;
+                if self.rattle_phase > 2.0 * PI {
+                    self.rattle_phase -= 2.0 * PI;
+                }
+                r.amplitude * 1.4 * burst_win * pulse * carrier
             } else {
-                self.rattle_env *= (-1.0 / (0.025 * fs)).exp();
+                0.0
             }
-            self.rattle_phase += 2.0 * PI * r.freq_hz / fs;
-            if self.rattle_phase > 2.0 * PI {
-                self.rattle_phase -= 2.0 * PI;
-            }
-            self.rattle_env * self.rattle_phase.sin()
         } else {
             0.0
         };

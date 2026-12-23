@@ -1,5 +1,11 @@
 //! Zero-friction Magic Mode UX primitives: Sound Score card, Jargon Guard & Dictionary,
-//! and pure-analog physical knob/sub-plate recommendations (Spec 0004).
+//! pure-analog physical knob/sub-plate recommendations, and audition stems (Spec 0004).
+
+pub mod stems;
+pub use stems::{
+    encode_stereo_wav_pcm16, render_lufs_matched_pair, render_taste_stem, synthesize_stem,
+    taste_params_to_biquads, AuditionStem, MAX_STEM_PEAK,
+};
 
 use crate::types::DspError;
 use serde::{Deserialize, Serialize};
