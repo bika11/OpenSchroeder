@@ -160,6 +160,23 @@ pub struct RoomProfile {
     pub speaker: [f64; 3],
     pub mic: [f64; 3],
     pub preset_name: String,
+    #[serde(default)]
+    pub geometry_measured: bool,
+    #[serde(default = "default_speaker_type")]
+    pub speaker_type: String,
+}
+
+fn default_speaker_type() -> String {
+    "bookshelf".to_string()
+}
+
+pub fn normalize_speaker_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "laptop" | "builtin" => "laptop".to_string(),
+        "floorstanding" | "tower" => "floorstanding".to_string(),
+        "subwoofer" | "sub" | "2.1" => "subwoofer".to_string(),
+        _ => "bookshelf".to_string(),
+    }
 }
 
 impl Default for RoomProfile {
@@ -200,6 +217,35 @@ impl RoomProfile {
             speaker: spk,
             mic,
             preset_name: preset_name.to_string(),
+            geometry_measured: false,
+            speaker_type: default_speaker_type(),
+        }
+    }
+
+    pub fn speaker_f_min_hz(&self) -> f64 {
+        match self.speaker_type.as_str() {
+            "laptop" => 260.0,
+            "floorstanding" => 32.0,
+            "subwoofer" => 25.0,
+            _ => 55.0,
+        }
+    }
+
+    pub fn has_subwoofer(&self) -> bool {
+        self.speaker_type == "subwoofer"
+    }
+}
+
+pub fn format_knob_advice(knobs: &AnalogKnobPlan, speaker_type: &str) -> String {
+    match speaker_type {
+        "laptop" => "Laptop speakers naturally roll off below ~260 Hz — our Room Filter focuses on vocal clarity and upper balance (260 Hz–16 kHz) without overdriving small speakers.".to_string(),
+        "subwoofer" => knobs.summary.clone(),
+        _ => {
+            if let Some(idx) = knobs.summary.find("On your sub:") {
+                knobs.summary[..idx].trim().to_string()
+            } else {
+                knobs.summary.clone()
+            }
         }
     }
 }
@@ -233,6 +279,7 @@ pub fn build_action_plan(
     corr: &CanonicalCorrection,
     rms_dbfs: f64,
     peak_dbfs: f64,
+    is_simulated: bool,
 ) -> ActionPlan {
     let (signal_quality, quality_hint) = if peak_dbfs > -0.5 {
         (
@@ -249,48 +296,75 @@ pub fn build_action_plan(
     } else {
         (
             "good".to_string(),
-            "Great level! We captured a clear snapshot of your room.".to_string(),
+            "Good signal level captured from your microphone.".to_string(),
         )
     };
 
-    // 1. Physical speaker move via residual GP placement optimizer.
-    let step_req = PlacementStepRequest {
-        history: vec![],
-        bounds: None,
-        lx: room.lx,
-        ly: room.ly,
-        lz: room.lz,
-        mic_x: room.mic[0],
-        mic_y: room.mic[1],
-        preset: "hybrid".to_string(),
-    };
-    let (move_title, move_detail, ghost_move) = match compute_placement_step(&step_req) {
-        Ok(step) => (
-            format!("{} (~{:.0} cm)", step.direction_label, step.distance_cm),
-            format!(
-                "Best free upgrade: slide your speaker to ({:.2} m, {:.2} m) to smooth deep room bass.",
-                step.next_x, step.next_y
-            ),
-            Some([step.next_x, step.next_y]),
-        ),
-        Err(_) => (
-            "Check speaker distance from the wall".to_string(),
-            "Try nudging your speakers 10–15 cm further from the front wall for tighter bass."
-                .to_string(),
-            None,
-        ),
+    // 1. Physical speaker move: ONLY run geometry optimizer when real room dims are measured (or explicit demo).
+    let (move_title, move_detail, move_impact, move_cta_label, move_cta_action, ghost_move) =
+        if !room.geometry_measured && !is_simulated {
+            (
+                "Measure your room & speaker distances".to_string(),
+                "Not measured yet. Measure your room width, length, height, and speaker wall distances with a tape measure to unlock real placement advice.".to_string(),
+                "Not measured yet".to_string(),
+                "Enter Real Measurements".to_string(),
+                "enter_room_dims".to_string(),
+                None,
+            )
+        } else {
+            let step_req = PlacementStepRequest {
+                history: vec![],
+                bounds: None,
+                lx: room.lx,
+                ly: room.ly,
+                lz: room.lz,
+                mic_x: room.mic[0],
+                mic_y: room.mic[1],
+                preset: "hybrid".to_string(),
+            };
+            match compute_placement_step(&step_req) {
+                Ok(step) => (
+                    format!("{} (~{:.0} cm)", step.direction_label, step.distance_cm),
+                    format!(
+                        "Model suggestion from your room size: slide your speaker to ({:.2} m, {:.2} m) to smooth deep room bass.",
+                        step.next_x, step.next_y
+                    ),
+                    if is_simulated {
+                        "Simulated demo".to_string()
+                    } else {
+                        "From your measured room".to_string()
+                    },
+                    "View in 3D Room".to_string(),
+                    "show_3d".to_string(),
+                    Some([step.next_x, step.next_y]),
+                ),
+                Err(_) => (
+                    "Check speaker distance from the wall".to_string(),
+                    "Try nudging your speakers 10–15 cm further from the front wall for tighter bass."
+                        .to_string(),
+                    "General tip".to_string(),
+                    "View in 3D Room".to_string(),
+                    "show_3d".to_string(),
+                    None,
+                ),
+            }
+        };
+
+    // 2. Speaker-appropriate dial advice (+ wall reflection distance only when measured or simulated).
+    let base_advice = format_knob_advice(knobs, &room.speaker_type);
+    let panel_detail = if room.geometry_measured || is_simulated {
+        let wall_dist = room.speaker[0]
+            .min(room.lx - room.speaker[0])
+            .min(room.speaker[1]);
+        format!(
+            "{base_advice} Also consider a soft panel or curtain on the nearest wall (~{:.1} m away) to calm echoes.",
+            wall_dist
+        )
+    } else {
+        format!("{base_advice} Enter real wall distances in Guided Tune to check reflection timing.")
     };
 
-    // 2. Amp dials + nearest wall reflection tip.
-    let wall_dist = room.speaker[0]
-        .min(room.lx - room.speaker[0])
-        .min(room.speaker[1]);
-    let panel_detail = format!(
-        "{} Also consider a soft panel or curtain on the nearest wall (~{:.1} m away) to calm echoes.",
-        knobs.summary, wall_dist
-    );
-
-    // 3. Live room filter summary.
+    // 3. Live room filter summary (explicitly labeled as predicted until re-measured).
     let band_count = corr
         .channels
         .first()
@@ -298,12 +372,12 @@ pub fn build_action_plan(
         .unwrap_or(0);
     let gain_pts = (score_after.score - score_before.score).max(0.0);
     let filter_title = if gain_pts >= 0.5 {
-        format!("Apply Live Room Filter (+{:.0} pts)", gain_pts.round())
+        format!("Apply Live Room Filter (+{:.0} pts predicted)", gain_pts.round())
     } else {
         "Apply Live Room Filter".to_string()
     };
     let filter_detail = format!(
-        "Ready with {band_count} smooth tone adjustments (headroom {:.1} dB). Toggle on/off live while playing music.",
+        "Ready with {band_count} smooth tone adjustments (headroom {:.1} dB). Apply live, then run Verify Live Filter to measure the real change.",
         corr.preamp_db
     );
 
@@ -313,16 +387,24 @@ pub fn build_action_plan(
             kind: "physical".to_string(),
             title: move_title,
             detail: move_detail,
-            impact_label: "Free upgrade".to_string(),
-            cta_label: "View in 3D Room".to_string(),
-            cta_action: "show_3d".to_string(),
+            impact_label: move_impact,
+            cta_label: move_cta_label,
+            cta_action: move_cta_action,
         },
         ActionItem {
             id: "dials".to_string(),
             kind: "room".to_string(),
-            title: "Dial & Echo Tip".to_string(),
+            title: if room.speaker_type == "laptop" {
+                "Speaker Limits Tip".to_string()
+            } else {
+                "Dial & Echo Tip".to_string()
+            },
             detail: panel_detail,
-            impact_label: "No software needed".to_string(),
+            impact_label: if room.geometry_measured || is_simulated {
+                "No software needed".to_string()
+            } else {
+                "Measured tone only".to_string()
+            },
             cta_label: "See Room Panels".to_string(),
             cta_action: "open_treatment".to_string(),
         },
@@ -331,7 +413,11 @@ pub fn build_action_plan(
             kind: "live_eq".to_string(),
             title: filter_title,
             detail: filter_detail,
-            impact_label: format!("{:.0} → {:.0} / 100", score_before.score.round(), score_after.score.round()),
+            impact_label: format!(
+                "{:.0} → {:.0} (predicted)",
+                score_before.score.round(),
+                score_after.score.round()
+            ),
             cta_label: "🔊 Apply Live to Speakers".to_string(),
             cta_action: "apply_pipewire".to_string(),
         },
@@ -389,8 +475,9 @@ pub fn re_solve_scan_for_taste(
         .map_err(|e| format!("sound score failed: {e}"))?;
     let sound_score_after = compute_sound_score(freqs, &corrected_db, &anchored_target)
         .map_err(|e| format!("sound score after failed: {e}"))?;
-    let analog_knobs = solve_analog_knobs(freqs, mag_db, &anchored_target)
+    let mut analog_knobs = solve_analog_knobs(freqs, mag_db, &anchored_target)
         .map_err(|e| format!("analog knobs failed: {e}"))?;
+    analog_knobs.summary = format_knob_advice(&analog_knobs, &room.speaker_type);
 
     let mut jargon_hits = Vec::new();
     for text in [
@@ -419,6 +506,7 @@ pub fn re_solve_scan_for_taste(
         &corr,
         rms_dbfs,
         peak_dbfs,
+        existing.is_simulated,
     );
 
     let mut updated = existing.clone();
@@ -435,25 +523,31 @@ pub fn re_solve_scan_for_taste(
     updated.preamp_db = round2(corr.preamp_db);
     updated.headroom_loss_db = round2(corr.estimated_headroom_loss_db);
     updated.action_plan = Some(action_plan);
+    // Target changed, so any prior post-EQ verification pass is stale.
+    updated.verified_mag_db = None;
+    updated.verified_score_after = None;
+    updated.verified_source = None;
 
     Ok((updated, corr))
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct VirtualScanResponse {
+    pub data_source: String,
+    pub is_simulated: bool,
     pub magic: MagicModeSummary,
     pub freqs_hz: Vec<f64>,
     pub mag_db: Vec<f64>,
     pub target_db: Vec<f64>,
     pub corrected_db: Vec<f64>,
-    pub nmp_mask: Vec<f64>,
-    pub drift_ppm: f64,
+    pub nmp_mask: Option<Vec<f64>>,
+    pub drift_ppm: Option<f64>,
     pub drift_target_ppm: f64,
-    pub bsr_rattle: BsrRattleSummary,
-    pub grade: GradeReport,
+    pub bsr_rattle: Option<BsrRattleSummary>,
+    pub grade: Option<GradeReport>,
     pub sbir_notches: Vec<SbirNotch>,
     pub early_reflections: Vec<EarlyReflectionSummary>,
-    pub room_knowledge_pct: f64,
+    pub room_knowledge_pct: Option<f64>,
     pub bark_quarantined_frames: usize,
     pub total_frames: usize,
     pub kept_frames: usize,
@@ -463,6 +557,12 @@ pub struct VirtualScanResponse {
     pub room: RoomSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_plan: Option<ActionPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_mag_db: Option<Vec<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_score_after: Option<SoundScoreCard>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verified_source: Option<String>,
 }
 
 pub fn run_virtual_scan(
@@ -711,9 +811,12 @@ pub fn run_virtual_scan(
         &correction,
         -22.0,
         -6.0,
+        true,
     );
 
     let resp = VirtualScanResponse {
+        data_source: "simulated_demo".to_string(),
+        is_simulated: true,
         magic: MagicModeSummary {
             sound_score,
             sound_score_after,
@@ -725,14 +828,14 @@ pub fn run_virtual_scan(
         mag_db: mag_db.into_iter().map(round2).collect(),
         target_db: anchored_target.into_iter().map(round2).collect(),
         corrected_db,
-        nmp_mask: nmp_mask.into_iter().map(round2).collect(),
-        drift_ppm: round2(drift_info.drift_ppm),
+        nmp_mask: Some(nmp_mask.into_iter().map(round2).collect()),
+        drift_ppm: Some(round2(drift_info.drift_ppm)),
         drift_target_ppm: round2(drift_target),
-        bsr_rattle,
-        grade,
+        bsr_rattle: Some(bsr_rattle),
+        grade: Some(grade),
         sbir_notches,
         early_reflections,
-        room_knowledge_pct: round2(knowledge_pct),
+        room_knowledge_pct: Some(round2(knowledge_pct)),
         bark_quarantined_frames: mmm.quarantined_indices.len(),
         total_frames: mmm.n_frames_total,
         kept_frames: mmm.n_frames_kept,
@@ -749,6 +852,9 @@ pub fn run_virtual_scan(
             mic: [mic.x, mic.y, mic.z],
         },
         action_plan: Some(action_plan),
+        verified_mag_db: None,
+        verified_score_after: None,
+        verified_source: None,
     };
 
     Ok((resp, correction))

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0c0f14" />
   <title>OpenSchroeder — Room Sound Studio</title>
-  <link rel="stylesheet" href="styles.css?v=3" />
+  <link rel="stylesheet" href="styles.css?v=4" />
 </head>
 <body>
   <div class="ambient-glow ambient-glow--amber" aria-hidden="true"></div>
@@ -48,6 +48,11 @@
     <!-- 1. MAGIC MODE (Strictly zero technical jargon)                   -->
     <!-- ================================================================ -->
     <section id="view-magic" class="view is-active" role="tabpanel" aria-labelledby="tab-magic">
+      <!-- Explicit Data Provenance Banner -->
+      <div class="provenance-banner is-empty" id="provenanceBanner" role="status" aria-live="polite">
+        Not measured yet — pick your speaker type and tap Measure to capture real room data.
+      </div>
+
       <!-- 3-Step Guided Journey Bar -->
       <div class="journey-bar" role="status" aria-label="Setup steps">
         <div class="journey-step is-current" id="guideStep1">
@@ -60,17 +65,18 @@
         </div>
         <div class="journey-step" id="guideStep3">
           <span class="step-num">3</span>
-          <span class="step-text">Apply Live</span>
+          <span class="step-text">Apply &amp; Verify Live</span>
         </div>
       </div>
 
-      <!-- Quick Room Size Pills -->
-      <div class="room-preset-bar" role="group" aria-label="Room size">
-        <span class="room-preset-label">Your room:</span>
-        <button class="chip-btn room-chip" data-preset="desk" type="button">Desk</button>
-        <button class="chip-btn room-chip" data-preset="bedroom" type="button">Bedroom</button>
-        <button class="chip-btn room-chip is-active" data-preset="living" type="button">Living Room</button>
-        <button class="chip-btn room-chip" data-preset="large" type="button">Large</button>
+      <!-- Speaker Type Selector + Honest Room Dimensions Status -->
+      <div class="room-preset-bar" id="speakerTypeBar" role="group" aria-label="Speaker type">
+        <span class="room-preset-label">Your speakers:</span>
+        <button class="chip-btn spk-chip" data-spk="laptop" type="button">Laptop Speakers</button>
+        <button class="chip-btn spk-chip is-active" data-spk="bookshelf" type="button">Bookshelf / Hi-Fi</button>
+        <button class="chip-btn spk-chip" data-spk="floorstanding" type="button">Floorstanding</button>
+        <button class="chip-btn spk-chip" data-spk="subwoofer" type="button">With Subwoofer</button>
+        <span class="room-dims-status" id="roomDimsStatus">Room size: Not measured yet (optional)</span>
       </div>
 
       <div class="magic-hero">
@@ -95,8 +101,9 @@
           </div>
 
           <div class="before-after-toggle" role="group" aria-label="Compare before and after">
-            <button class="seg-btn is-active" id="btnCompareBefore" type="button">Before</button>
-            <button class="seg-btn" id="btnCompareAfter" type="button">After</button>
+            <button class="seg-btn is-active" id="btnCompareBefore" type="button">Before (Measured)</button>
+            <button class="seg-btn" id="btnCompareAfter" type="button">After (Predicted)</button>
+            <button class="seg-btn" id="btnCompareVerified" type="button" disabled hidden>After (Verified Live)</button>
           </div>
 
           <div class="bars-grid">
@@ -157,8 +164,11 @@
             <button class="btn-ghost btn-sm" id="btnMusicTune" type="button">
               🎵 Tune With Any Song
             </button>
+            <button class="btn-ghost btn-sm" id="btnVerifyAfter" type="button" disabled>
+              🎯 Verify Live Filter
+            </button>
             <button class="btn-ghost btn-sm" id="btnVelvetScan" type="button">
-              ✨ Demo Room
+              ✨ Demo Room (Simulated)
             </button>
           </div>
 
@@ -358,9 +368,14 @@
           </div>
 
           <div class="dim-controls">
-            <label>Width (m)<input type="number" id="roomLx" value="4.8" min="2.5" max="12" step="0.1" /></label>
-            <label>Length (m)<input type="number" id="roomLy" value="6.0" min="2.5" max="15" step="0.1" /></label>
-            <label>Height (m)<input type="number" id="roomLz" value="2.7" min="2.1" max="5" step="0.1" /></label>
+            <label>Width (m)<input type="number" id="roomLx" value="4.8" min="2.2" max="15" step="0.1" /></label>
+            <label>Length (m)<input type="number" id="roomLy" value="6.0" min="2.2" max="18" step="0.1" /></label>
+            <label>Height (m)<input type="number" id="roomLz" value="2.7" min="2.0" max="6" step="0.1" /></label>
+            <label>Spk X (m)<input type="number" id="spkX" value="1.15" min="0.2" max="14" step="0.05" /></label>
+            <label>Spk Y (m)<input type="number" id="spkY" value="1.14" min="0.2" max="17" step="0.05" /></label>
+            <label>Seat X (m)<input type="number" id="micX" value="3.22" min="0.2" max="14" step="0.05" /></label>
+            <label>Seat Y (m)<input type="number" id="micY" value="2.04" min="0.2" max="17" step="0.05" /></label>
+            <button class="btn-primary btn-sm" id="btnSaveRealRoom" type="button">📏 Save Real Room Measurements</button>
             <div class="modes-pill-list" id="nearestModesList"></div>
           </div>
         </article>
@@ -496,9 +511,10 @@
           </div>
 
           <div class="fr-legend">
-            <span><i class="swatch sw-raw"></i> Raw</span>
+            <span><i class="swatch sw-raw"></i> Raw (Measured)</span>
             <span><i class="swatch sw-target"></i> Target</span>
-            <span><i class="swatch sw-corr"></i> Corrected</span>
+            <span><i class="swatch sw-corr"></i> Predicted After EQ</span>
+            <span><i class="swatch sw-verified"></i> Verified Live After</span>
             <span><i class="swatch sw-nmp"></i> NMP Null-Protected</span>
           </div>
         </article>
@@ -573,6 +589,6 @@
     </section>
   </main>
 
-  <script type="module" src="app.js?v=3"></script>
+  <script type="module" src="app.js?v=4"></script>
 </body>
 </html>

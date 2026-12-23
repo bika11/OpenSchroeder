@@ -98,14 +98,28 @@ async function checkHealth() {
 // ---------------------------------------------------------------------------
 function renderSoundScore() {
   if (!state.scan) return;
-  const card = state.compareMode === "after"
-    ? state.scan.magic.sound_score_after
-    : state.scan.magic.sound_score;
+  const hasVerified = Boolean(state.scan.verified_score_after);
+  if ($("btnCompareVerified")) {
+    $("btnCompareVerified").hidden = !hasVerified;
+    $("btnCompareVerified").disabled = !hasVerified;
+  }
+  if ($("btnVerifyAfter")) {
+    $("btnVerifyAfter").disabled = Boolean(state.scan.is_simulated);
+  }
+
+  let card = state.scan.magic.sound_score;
+  let caption = state.scan.is_simulated ? "Simulated demo (before)" : "Before (measured)";
+  if (state.compareMode === "verified" && state.scan.verified_score_after) {
+    card = state.scan.verified_score_after;
+    caption = "After (verified live!)";
+  } else if (state.compareMode === "after") {
+    card = state.scan.magic.sound_score_after;
+    caption = state.scan.is_simulated ? "Simulated demo (after)" : "After (predicted)";
+  }
 
   const score = Math.round(card.score);
   $("magicScoreValue").textContent = score;
-  $("magicScoreState").textContent =
-    state.compareMode === "after" ? "After tuning" : "Current room";
+  $("magicScoreState").textContent = caption;
 
   const offset = GAUGE_CIRC * (1 - Math.max(0, Math.min(100, card.score)) / 100);
   $("scoreGaugeCircle").style.strokeDashoffset = offset.toFixed(2);
@@ -124,8 +138,34 @@ function renderSoundScore() {
   $("quickWinAction").textContent = card.quick_win.action;
   $("quickWinGain").textContent = `Estimated boost: +${Math.round(card.quick_win.estimated_gain_points)} points`;
   $("magicAnalogTip").textContent = state.scan.magic.analog_knobs.summary;
-  $("magicKnowledgePct").textContent = `${Math.round(state.scan.room_knowledge_pct)}%`;
+  $("magicKnowledgePct").textContent =
+    state.scan.room_knowledge_pct != null ? `${Math.round(state.scan.room_knowledge_pct)}%` : "—";
   $("magicBarkSkipped").textContent = `${state.scan.bark_quarantined_frames}`;
+}
+
+function updateProvenanceBanner(scan) {
+  const el = $("provenanceBanner");
+  if (!el) return;
+  el.classList.remove("is-empty", "is-measured", "is-verified", "is-simulated");
+  if (!scan) {
+    el.classList.add("is-empty");
+    el.textContent = "Not measured yet — pick your speaker type and tap Measure to capture real room data.";
+  } else if (scan.verified_score_after) {
+    el.classList.add("is-verified");
+    const b = Math.round(scan.magic.sound_score.score);
+    const v = Math.round(scan.verified_score_after.score);
+    const d = v - b;
+    el.textContent = `✅ VERIFIED LIVE · Before ${b} → Verified After ${v} (${d >= 0 ? "+" : ""}${d} pts measured with your mic!)`;
+  } else if (scan.is_simulated || scan.data_source === "simulated_demo") {
+    el.classList.add("is-simulated");
+    el.textContent = "⚠️ SIMULATED DEMO DATA — Virtual test room (not your real room).";
+  } else if (scan.data_source === "measured_laptop_sweep") {
+    el.classList.add("is-measured");
+    el.textContent = "✅ MEASURED LIVE · Laptop Sweep (real room response, echoes & rattle check).";
+  } else {
+    el.classList.add("is-measured");
+    el.textContent = "✅ MEASURED LIVE · Phone Mic (level balance only — run a Laptop Sweep for echoes & rattles).";
+  }
 }
 
 function updateMagicArrow(dxCm, dyCm) {
@@ -213,6 +253,17 @@ function runLiveVelvetScan() {
 
 function applyScanData(data) {
   state.scan = data;
+  updateProvenanceBanner(data);
+  if (data.verified_score_after) {
+    state.compareMode = "verified";
+    if ($("btnCompareBefore")) $("btnCompareBefore").classList.remove("is-active");
+    if ($("btnCompareAfter")) $("btnCompareAfter").classList.remove("is-active");
+    if ($("btnCompareVerified")) {
+      $("btnCompareVerified").hidden = false;
+      $("btnCompareVerified").disabled = false;
+      $("btnCompareVerified").classList.add("is-active");
+    }
+  }
   renderSoundScore();
   renderProLab(data);
   if (data.action_plan) {
@@ -298,7 +349,17 @@ function renderActionPlan(plan) {
 }
 
 function handleActionCta(action, plan) {
-  if (action === "show_3d") {
+  if (action === "enter_room_dims") {
+    const tab = $("tab-guided");
+    if (tab) tab.click();
+    setTimeout(() => {
+      const lx = $("roomLx");
+      if (lx) {
+        lx.scrollIntoView({ behavior: "smooth", block: "center" });
+        lx.focus();
+      }
+    }, 100);
+  } else if (action === "show_3d") {
     if (plan && Array.isArray(plan.ghost_move) && plan.ghost_move.length === 2) {
       state.ghostSpeaker = { x: plan.ghost_move[0], y: plan.ghost_move[1] };
     }
@@ -331,20 +392,36 @@ function applyRoomProfileUI(room) {
   if ($("roomLx")) $("roomLx").value = String(room.lx);
   if ($("roomLy")) $("roomLy").value = String(room.ly);
   if ($("roomLz")) $("roomLz").value = String(room.lz);
-  document.querySelectorAll(".room-chip").forEach((b) => {
-    b.classList.toggle("is-active", b.dataset.preset === room.preset_name);
+  if ($("spkX") && room.speaker) $("spkX").value = String(room.speaker[0]);
+  if ($("spkY") && room.speaker) $("spkY").value = String(room.speaker[1]);
+  if ($("micX") && room.mic) $("micX").value = String(room.mic[0]);
+  if ($("micY") && room.mic) $("micY").value = String(room.mic[1]);
+  document.querySelectorAll(".spk-chip").forEach((b) => {
+    b.classList.toggle("is-active", b.dataset.spk === room.speaker_type);
   });
+  const statusEl = $("roomDimsStatus");
+  if (statusEl) {
+    statusEl.textContent = room.geometry_measured
+      ? `Measured room: ${room.lx} × ${room.ly} × ${room.lz} m`
+      : "Room size: Not measured yet (optional)";
+  }
 }
 
-async function selectRoomPreset(presetName) {
+async function selectSpeakerType(speakerType) {
   try {
-    const room = await postJson("/api/room", { preset_name: presetName });
+    const room = await postJson("/api/room", { speaker_type: speakerType });
     applyRoomProfileUI(room);
-    if ($("view-guided").classList.contains("is-active")) {
-      refreshModalHeatmap();
+    if ($("browserMicNote")) {
+      const labels = {
+        laptop: "Laptop speakers selected — deep bass below 260 Hz is protected.",
+        bookshelf: "Bookshelf / Hi-Fi selected — subwoofer tips hidden.",
+        floorstanding: "Floorstanding selected — full bass range enabled.",
+        subwoofer: "Subwoofer system selected — sub blend tips enabled.",
+      };
+      $("browserMicNote").textContent = labels[speakerType] || "";
     }
   } catch (err) {
-    console.warn("Room preset failed", err);
+    console.warn("Speaker type update failed", err);
   }
 }
 
@@ -353,7 +430,19 @@ async function saveCustomRoomDims() {
     const lx = parseFloat($("roomLx").value || "4.8");
     const ly = parseFloat($("roomLy").value || "6.0");
     const lz = parseFloat($("roomLz").value || "2.7");
-    const room = await postJson("/api/room", { preset_name: "custom", lx, ly, lz });
+    const spkX = parseFloat($("spkX") ? $("spkX").value : "1.15");
+    const spkY = parseFloat($("spkY") ? $("spkY").value : "1.14");
+    const micX = parseFloat($("micX") ? $("micX").value : "3.22");
+    const micY = parseFloat($("micY") ? $("micY").value : "2.04");
+    const room = await postJson("/api/room", {
+      preset_name: "custom",
+      lx,
+      ly,
+      lz,
+      speaker: [spkX, spkY, 1.05],
+      mic: [micX, micY, 1.05],
+      geometry_measured: true,
+    });
     applyRoomProfileUI(room);
     scheduleHeatmapRefresh();
   } catch (_) {
@@ -730,35 +819,53 @@ function drawMikiCurve(freqs, alphas) {
 // Pro Lab: Frequency Response Canvas + Telemetry + Exports
 // ---------------------------------------------------------------------------
 function renderProLab(data) {
-  $("proDriftOut").textContent = `${data.drift_ppm.toFixed(2)} ppm`;
-  $("proKnowledgeOut").textContent = `${data.room_knowledge_pct.toFixed(1)}%`;
+  $("proDriftOut").textContent =
+    data.drift_ppm != null ? `${data.drift_ppm.toFixed(2)} ppm` : "Not measured (needs sweep)";
+  $("proKnowledgeOut").textContent =
+    data.room_knowledge_pct != null ? `${data.room_knowledge_pct.toFixed(1)}%` : "Not measured";
   $("proBarkOut").textContent = `${data.bark_quarantined_frames} / ${data.total_frames}`;
   $("proPreampOut").textContent = `${data.preamp_db.toFixed(1)} dB (${data.headroom_loss_db.toFixed(1)})`;
-  $("proSchroederOut").textContent = `${data.room.schroeder_hz.toFixed(0)} Hz`;
-  $("proGradeClarityOut").textContent = `${data.grade.c50_db.toFixed(1)} / ${data.grade.c80_db.toFixed(1)} dB`;
+  $("proSchroederOut").textContent =
+    data.is_simulated || (state.room && state.room.geometry_measured)
+      ? `${data.room.schroeder_hz.toFixed(0)} Hz (model)`
+      : "Needs real room dims";
+  $("proGradeClarityOut").textContent =
+    data.grade != null
+      ? `${data.grade.c50_db.toFixed(1)} / ${data.grade.c80_db.toFixed(1)} dB`
+      : "Not measured (needs sweep)";
 
   const rattleBox = $("proRattleBox");
-  rattleBox.classList.toggle("is-clean", !data.bsr_rattle.detected);
-  $("proRattleTitle").textContent = data.bsr_rattle.detected
-    ? `BSR Alert: ${data.bsr_rattle.source_type || "Detected"}`
-    : "BSR Rattle Check: Clean";
-  $("proRattleBody").textContent = data.bsr_rattle.explanation;
+  if (data.bsr_rattle == null) {
+    rattleBox.classList.add("is-clean");
+    $("proRattleTitle").textContent = "BSR Rattle Check: Not measured yet";
+    $("proRattleBody").textContent = "Run a Laptop Mic Sweep to test for speaker or room rattles.";
+  } else {
+    rattleBox.classList.toggle("is-clean", !data.bsr_rattle.detected);
+    $("proRattleTitle").textContent = data.bsr_rattle.detected
+      ? `BSR Alert: ${data.bsr_rattle.source_type || "Detected"}`
+      : "BSR Rattle Check: Clean";
+    $("proRattleBody").textContent = data.bsr_rattle.explanation;
+  }
 
-  $("sbirTableBody").innerHTML = data.sbir_notches
-    .map(
-      (n) =>
-        `<tr><td>${n.wall}</td><td>${n.path_diff_m.toFixed(2)}</td><td>${n.delay_ms.toFixed(2)}</td><td>${
-          isFinite(n.f_null_hz) ? n.f_null_hz.toFixed(0) : "—"
-        }</td></tr>`
-    )
-    .join("");
+  $("sbirTableBody").innerHTML = data.sbir_notches.length
+    ? data.sbir_notches
+        .map(
+          (n) =>
+            `<tr><td>${n.wall}</td><td>${n.path_diff_m.toFixed(2)}</td><td>${n.delay_ms.toFixed(2)}</td><td>${
+              isFinite(n.f_null_hz) ? n.f_null_hz.toFixed(0) : "—"
+            }</td></tr>`
+        )
+        .join("")
+    : `<tr><td colspan="4">Not measured — enter real room &amp; speaker distances in Guided Tune.</td></tr>`;
 
-  $("reflectionsTableBody").innerHTML = data.early_reflections
-    .map(
-      (r) =>
-        `<tr><td>${r.wall || "multi"}</td><td>${r.order}</td><td>${r.delay_ms.toFixed(2)}</td><td>${r.level_db_rel.toFixed(1)}</td></tr>`
-    )
-    .join("");
+  $("reflectionsTableBody").innerHTML = data.early_reflections.length
+    ? data.early_reflections
+        .map(
+          (r) =>
+            `<tr><td>${r.wall || "multi"}</td><td>${r.order}</td><td>${r.delay_ms.toFixed(2)}</td><td>${r.level_db_rel.toFixed(1)}</td></tr>`
+        )
+        .join("")
+    : `<tr><td colspan="4">Not measured — enter real room &amp; speaker distances in Guided Tune.</td></tr>`;
 
   drawFrPlot(data);
 }
@@ -769,6 +876,15 @@ function drawFrPlot(data) {
   const W = canvas.width;
   const H = canvas.height;
   ctx.clearRect(0, 0, W, H);
+
+  if (!data || !data.freqs_hz || !data.freqs_hz.length) {
+    ctx.fillStyle = "rgba(154,164,178,0.85)";
+    ctx.font = "15px sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("No real measurement yet — run Phone Mic or Laptop Sweep.", W / 2, H / 2);
+    return;
+  }
 
   const padL = 48;
   const padR = 20;
@@ -814,13 +930,15 @@ function drawFrPlot(data) {
     ctx.fillText(`${db > 0 ? "+" : ""}${db}`, padL - 8, y);
   });
 
-  // NMP Null-Protected shading bands
-  ctx.fillStyle = "rgba(248, 113, 113, 0.22)";
-  for (let i = 0; i < data.freqs_hz.length - 1; i++) {
-    if (data.nmp_mask[i] < 0.72) {
-      const x0 = fx(data.freqs_hz[i]);
-      const x1 = fx(data.freqs_hz[i + 1]);
-      ctx.fillRect(x0, padT, Math.max(2, x1 - x0), ph);
+  // NMP Null-Protected shading bands (only when actually measured/present)
+  if (Array.isArray(data.nmp_mask) && data.nmp_mask.length === data.freqs_hz.length) {
+    ctx.fillStyle = "rgba(248, 113, 113, 0.22)";
+    for (let i = 0; i < data.freqs_hz.length - 1; i++) {
+      if (data.nmp_mask[i] < 0.72) {
+        const x0 = fx(data.freqs_hz[i]);
+        const x1 = fx(data.freqs_hz[i + 1]);
+        ctx.fillRect(x0, padT, Math.max(2, x1 - x0), ph);
+      }
     }
   }
 
@@ -842,7 +960,10 @@ function drawFrPlot(data) {
 
   drawLine(data.mag_db, "#64748b", 2.0);
   drawLine(data.target_db, "#f5a623", 1.8, [6, 5]);
-  drawLine(data.corrected_db, "#2dd4bf", 2.8);
+  drawLine(data.corrected_db, "#2dd4bf", 2.4, [3, 3]);
+  if (Array.isArray(data.verified_mag_db) && data.verified_mag_db.length === data.freqs_hz.length) {
+    drawLine(data.verified_mag_db, "#4ade80", 2.8);
+  }
 }
 
 async function loadExportPreview(format) {
@@ -868,6 +989,7 @@ function initEvents() {
     state.compareMode = "before";
     $("btnCompareBefore").classList.add("is-active");
     $("btnCompareAfter").classList.remove("is-active");
+    if ($("btnCompareVerified")) $("btnCompareVerified").classList.remove("is-active");
     renderSoundScore();
     if (state.audioEl && !state.audioEl.paused) playActiveStem();
   });
@@ -875,9 +997,20 @@ function initEvents() {
     state.compareMode = "after";
     $("btnCompareAfter").classList.add("is-active");
     $("btnCompareBefore").classList.remove("is-active");
+    if ($("btnCompareVerified")) $("btnCompareVerified").classList.remove("is-active");
     renderSoundScore();
     if (state.audioEl && !state.audioEl.paused) playActiveStem();
   });
+  if ($("btnCompareVerified")) {
+    $("btnCompareVerified").addEventListener("click", () => {
+      if (!state.scan || !state.scan.verified_score_after) return;
+      state.compareMode = "verified";
+      $("btnCompareVerified").classList.add("is-active");
+      $("btnCompareBefore").classList.remove("is-active");
+      $("btnCompareAfter").classList.remove("is-active");
+      renderSoundScore();
+    });
+  }
 
   $("btnTasteA").addEventListener("click", () => fetchNextPreference("a"));
   $("btnTasteTie").addEventListener("click", () => fetchNextPreference("tie"));
@@ -897,13 +1030,17 @@ function initEvents() {
   $("btnStemPlay").addEventListener("click", playActiveStem);
   $("btnStemStop").addEventListener("click", stopStemAudio);
 
-  $("btnBrowserMic").addEventListener("click", recordBrowserMic);
-  if ($("btnLaptopSweep")) $("btnLaptopSweep").addEventListener("click", runLaptopSweep);
+  $("btnBrowserMic").addEventListener("click", () => recordBrowserMic(false));
+  if ($("btnLaptopSweep")) $("btnLaptopSweep").addEventListener("click", () => runLaptopSweep(false));
+  if ($("btnVerifyAfter")) $("btnVerifyAfter").addEventListener("click", runVerifyAfter);
   $("btnMusicTune").addEventListener("click", runMusicTune);
 
-  document.querySelectorAll(".room-chip").forEach((btn) => {
-    btn.addEventListener("click", () => selectRoomPreset(btn.dataset.preset));
+  document.querySelectorAll(".spk-chip").forEach((btn) => {
+    btn.addEventListener("click", () => selectSpeakerType(btn.dataset.spk));
   });
+  if ($("btnSaveRealRoom")) {
+    $("btnSaveRealRoom").addEventListener("click", saveCustomRoomDims);
+  }
 
   $("btnPwApply").addEventListener("click", applyPipeWire);
   $("btnPwBypass").addEventListener("click", bypassPipeWire);
@@ -1024,7 +1161,7 @@ function stopStemAudio() {
   $("stemStatus").textContent = "Stopped";
 }
 
-async function recordBrowserMic() {
+async function recordBrowserMic(isVerification = false) {
   const note = $("browserMicNote");
   const btn = $("btnBrowserMic");
   const meterFill = $("micLevelFill");
@@ -1036,7 +1173,9 @@ async function recordBrowserMic() {
     return;
   }
   btn.disabled = true;
-  note.textContent = "Requesting mic access...";
+  note.textContent = isVerification
+    ? "Verifying live filter — requesting mic..."
+    : "Requesting mic access...";
 
   let sr = 48000;
   let merged = null;
@@ -1062,7 +1201,11 @@ async function recordBrowserMic() {
     if (autoProbe) {
       note.textContent = "Starting soft sound from laptop speakers...";
       try {
-        await postJson("/api/live/probe/start", { duration_s: 6.5, rms: 0.08 });
+        await postJson("/api/live/probe/start", {
+          duration_s: 6.5,
+          rms: 0.08,
+          keep_filter_active: Boolean(isVerification),
+        });
         probeStarted = true;
         await new Promise((r) => setTimeout(r, 400));
       } catch (err) {
@@ -1085,7 +1228,9 @@ async function recordBrowserMic() {
     const targetSamples = Math.round(ctx.sampleRate * 4.5);
 
     note.textContent = "Slowly wave this phone in a small circle around your head!";
-    $("captureStatus").textContent = "Listening from this device...";
+    $("captureStatus").textContent = isVerification
+      ? "Measuring with filter ON..."
+      : "Listening from this device...";
 
     await new Promise((resolve) => {
       proc.onaudioprocess = (ev) => {
@@ -1160,7 +1305,9 @@ async function recordBrowserMic() {
 
   // Phase 2: Upload and analyze captured audio
   try {
-    note.textContent = "Building your personalized room plan...";
+    note.textContent = isVerification
+      ? "Comparing verified live measurement..."
+      : "Analyzing your real room recording...";
     const compact = new Array(merged.length);
     for (let i = 0; i < merged.length; i++) {
       compact[i] = Math.round(merged[i] * 1e5) / 1e5;
@@ -1171,36 +1318,17 @@ async function recordBrowserMic() {
       mode: "mmm",
       pcm_mic: compact,
       voice_dsp_disabled: voiceDspDisabled,
+      is_verification: Boolean(isVerification),
     });
     if (resp.scan) {
       applyScanData(resp.scan);
-    } else {
-      state.scan = state.scan || {
-        room: { lx: 4.8, ly: 6.0, lz: 2.7, speaker: [1.14, 1.15, 1.05], mic: [3.22, 2.05, 1.05] },
-        magic: {},
-        early_reflections: [],
-        sbir_notches: [],
-        grade: { early_reflections: [] },
-      };
-      state.scan.magic = {
-        sound_score: resp.sound_score,
-        sound_score_after: resp.sound_score_after,
-        analog_knobs: { summary: resp.analog_knobs_summary },
-        jargon_clean: resp.jargon_clean,
-        jargon_hits: [],
-      };
-      state.scan.freqs_hz = resp.freqs_hz;
-      state.scan.mag_db = resp.mag_db;
-      state.scan.target_db = resp.target_db;
-      state.scan.corrected_db = resp.corrected_db;
-      state.scan.bark_quarantined_frames = resp.frames_quarantined;
-      renderSoundScore();
-      if (resp.action_plan) renderActionPlan(resp.action_plan);
     }
 
     state.hasMeasured = true;
-    setJourneyStep(state.pwLiveActive ? 3 : 1);
-    $("captureStatus").textContent = "Room measured! Check your plan below.";
+    setJourneyStep(isVerification || state.pwLiveActive ? 3 : 1);
+    $("captureStatus").textContent = isVerification
+      ? "Live filter verified!"
+      : "Room measured! Check your plan below.";
     note.textContent = resp.warnings.length
       ? resp.warnings[0]
       : `Heard ${resp.frames_kept} clean frames (${resp.frames_quarantined} skipped).`;
@@ -1214,28 +1342,43 @@ async function recordBrowserMic() {
   }
 }
 
-async function runLaptopSweep() {
+async function runLaptopSweep(keepFilterActive = false) {
   const btn = $("btnLaptopSweep");
   const note = $("browserMicNote");
   btn.disabled = true;
-  note.textContent = "Running sweep on your laptop speakers and mic...";
-  $("captureStatus").textContent = "Sweeping room...";
+  note.textContent = keepFilterActive
+    ? "Running verification sweep through active Room Filter..."
+    : "Running sweep on your laptop speakers and mic...";
+  $("captureStatus").textContent = keepFilterActive ? "Verifying live..." : "Sweeping room...";
   try {
-    const resp = await postJson("/api/live/capture-sweep", {});
+    const resp = await postJson("/api/live/capture-sweep", {
+      keep_filter_active: Boolean(keepFilterActive),
+    });
     if (resp.scan) {
       applyScanData(resp.scan);
     }
     state.hasMeasured = true;
-    setJourneyStep(state.pwLiveActive ? 3 : 1);
+    setJourneyStep(keepFilterActive || state.pwLiveActive ? 3 : 1);
     $("capturePct").textContent = "100%";
     $("captureRingArc").style.strokeDashoffset = "0";
-    $("captureStatus").textContent = "Laptop sweep complete!";
+    $("captureStatus").textContent = keepFilterActive
+      ? "Live filter verified!"
+      : "Laptop sweep complete!";
     note.textContent = resp.message;
   } catch (err) {
     note.textContent = `Laptop sweep unavailable: ${err && err.message ? err.message : "check audio devices"}`;
     console.warn(err);
   } finally {
     btn.disabled = false;
+  }
+}
+
+async function runVerifyAfter() {
+  if (!state.scan || state.scan.is_simulated) return;
+  if (state.scan.data_source === "measured_laptop_sweep") {
+    await runLaptopSweep(true);
+  } else {
+    await recordBrowserMic(true);
   }
 }
 
@@ -1305,5 +1448,6 @@ initEvents();
 checkHealth();
 fetchRoomProfile();
 refreshPipeWireStatus();
-runQuickScanSilently();
+updateProvenanceBanner(null);
+drawFrPlot(null);
 fetchNextPreference();

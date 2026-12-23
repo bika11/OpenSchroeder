@@ -15,7 +15,7 @@ Cross-platform (**Linux, Windows, Android**) open-source (`MIT OR Apache-2.0`) H
 
 ## Rules & Skills
 
-- Rules: [.agents/rules/](.agents/rules/) ([recursive-improvement](.agents/rules/recursive-improvement.md), [documentation-first](.agents/rules/documentation-first.md), [dsp-and-hardware-safety](.agents/rules/dsp-and-hardware-safety.md))
+- Rules: [.agents/rules/](.agents/rules/) ([recursive-improvement](.agents/rules/recursive-improvement.md), [documentation-first](.agents/rules/documentation-first.md), [dsp-and-hardware-safety](.agents/rules/dsp-and-hardware-safety.md), [measurement-honesty](.agents/rules/measurement-honesty.md))
 - Skills: [.agents/skills/](.agents/skills/) (symlinked into `.claude/skills`, `.cursor/skills`): [compound-reflect](.agents/skills/compound-reflect/SKILL.md), [create-rule-or-skill](.agents/skills/create-rule-or-skill/SKILL.md), [doc-garden](.agents/skills/doc-garden/SKILL.md), [rea-teardown](.agents/skills/rea-teardown/SKILL.md)
 
 ## Core Invariants

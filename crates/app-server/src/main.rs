@@ -508,12 +508,14 @@ mod tests {
         assert_eq!(resp.freqs_hz.len(), resp.mag_db.len());
         assert_eq!(resp.freqs_hz.len(), resp.target_db.len());
         assert_eq!(resp.freqs_hz.len(), resp.corrected_db.len());
-        assert_eq!(resp.freqs_hz.len(), resp.nmp_mask.len());
+        assert_eq!(resp.freqs_hz.len(), resp.nmp_mask.as_ref().expect("simulated nmp_mask").len());
+        assert!(resp.is_simulated);
+        assert_eq!(resp.data_source, "simulated_demo");
         assert!(resp.magic.jargon_clean, "jargon hits: {:?}", resp.magic.jargon_hits);
+        let drift = resp.drift_ppm.expect("simulated drift_ppm");
         assert!(
-            (resp.drift_ppm - 47.0).abs() < 5.0,
-            "expected drift recovery near 47 ppm, got {}",
-            resp.drift_ppm
+            (drift - 47.0).abs() < 5.0,
+            "expected drift recovery near 47 ppm, got {drift}",
         );
         assert!(
             resp.bark_quarantined_frames >= 1,
@@ -631,6 +633,7 @@ mod tests {
                 pcm_mic,
                 pcm_ref: None,
                 voice_dsp_disabled: true,
+                is_verification: false,
             }),
         )
         .await
@@ -742,7 +745,7 @@ mod tests {
     }
 
     fn state_check_hint(resp: &str) -> bool {
-        resp.contains("\"show_3d\"") && resp.contains("\"apply_pipewire\"")
+        resp.contains("\"enter_room_dims\"") && resp.contains("\"apply_pipewire\"")
     }
 
     #[tokio::test]
@@ -761,6 +764,8 @@ mod tests {
                 lz: None,
                 speaker: None,
                 mic: None,
+                geometry_measured: None,
+                speaker_type: None,
             }),
         )
         .await
@@ -777,6 +782,8 @@ mod tests {
                 lz: Some(2.9),
                 speaker: None,
                 mic: None,
+                geometry_measured: None,
+                speaker_type: None,
             }),
         )
         .await
@@ -812,6 +819,7 @@ mod tests {
                 pcm_mic,
                 pcm_ref: None,
                 voice_dsp_disabled: true,
+                is_verification: false,
             }),
         )
         .await
@@ -848,5 +856,147 @@ mod tests {
         assert!(second_pref.updated_scan.is_some());
         let stored_taste = *state.active_taste.read().await;
         assert!((stored_taste.bass_db - second_pref.estimate.bass_db).abs() < 1e-6);
+    }
+
+    #[test]
+    fn web_app_does_not_auto_run_virtual_scan_on_boot() {
+        let js_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web/app.js");
+        let js = std::fs::read_to_string(&js_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", js_path.display()));
+        assert!(
+            !js.contains("runQuickScanSilently();"),
+            "web/app.js must NOT auto-load simulated demo data on boot"
+        );
+    }
+
+    #[tokio::test]
+    async fn phone_mic_analysis_does_not_fabricate_unmeasured_fields() {
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+        let pcm_mic: Vec<f32> = (0..16384)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                0.08 * (2.0 * std::f32::consts::PI * 180.0 * t).sin()
+                    + 0.05 * (2.0 * std::f32::consts::PI * 750.0 * t).sin()
+            })
+            .collect();
+        let resp = live_api::api_live_analyze_pcm(
+            State(state.clone()),
+            Json(live_api::AnalyzePcmRequest {
+                sample_rate: 48_000,
+                mode: "mmm".to_string(),
+                pcm_mic,
+                pcm_ref: None,
+                voice_dsp_disabled: true,
+                is_verification: false,
+            }),
+        )
+        .await
+        .expect("analyze_pcm should succeed")
+        .0;
+
+        assert_eq!(resp.scan.data_source, "measured_phone_mic");
+        assert!(!resp.scan.is_simulated);
+        assert!(resp.scan.drift_ppm.is_none());
+        assert!(resp.scan.grade.is_none());
+        assert!(resp.scan.bsr_rattle.is_none());
+        assert!(resp.scan.nmp_mask.is_none());
+        assert!(resp.scan.room_knowledge_pct.is_none());
+        assert!(resp.scan.sbir_notches.is_empty());
+        assert!(resp.scan.early_reflections.is_empty());
+        assert!(resp.action_plan.ghost_move.is_none());
+    }
+
+    #[tokio::test]
+    async fn laptop_speaker_profile_never_emits_subwoofer_tips() {
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+        let _ = live_api::api_set_room(
+            State(state.clone()),
+            Json(live_api::SetRoomRequest {
+                preset_name: None,
+                lx: None,
+                ly: None,
+                lz: None,
+                speaker: None,
+                mic: None,
+                geometry_measured: None,
+                speaker_type: Some("laptop".to_string()),
+            }),
+        )
+        .await;
+
+        let pcm_mic: Vec<f32> = (0..16384)
+            .map(|i| 0.06 * (2.0 * std::f32::consts::PI * 900.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let resp = live_api::api_live_analyze_pcm(
+            State(state),
+            Json(live_api::AnalyzePcmRequest {
+                sample_rate: 48_000,
+                mode: "mmm".to_string(),
+                pcm_mic,
+                pcm_ref: None,
+                voice_dsp_disabled: true,
+                is_verification: false,
+            }),
+        )
+        .await
+        .expect("analyze_pcm should succeed")
+        .0;
+
+        assert!(resp.freqs_hz[0] >= 259.0, "laptop profile should start >= 260 Hz, got {}", resp.freqs_hz[0]);
+        assert!(!resp.analog_knobs_summary.to_ascii_lowercase().contains("sub"));
+        assert!(!resp.analog_knobs_summary.to_ascii_lowercase().contains("crossover"));
+        for a in &resp.action_plan.actions {
+            let lower = format!("{} {}", a.title, a.detail).to_ascii_lowercase();
+            assert!(!lower.contains("on your sub"), "laptop action leaked sub advice: {lower}");
+            assert!(!lower.contains("crossover"), "laptop action leaked crossover advice: {lower}");
+        }
+    }
+
+    #[tokio::test]
+    async fn verification_pass_records_real_verified_after_score() {
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+        let make_pcm = |gain_mid: f32| -> Vec<f32> {
+            (0..16384)
+                .map(|i| {
+                    let t = i as f32 / 48_000.0;
+                    0.05 * (2.0 * std::f32::consts::PI * 200.0 * t).sin()
+                        + gain_mid * (2.0 * std::f32::consts::PI * 1000.0 * t).sin()
+                })
+                .collect()
+        };
+
+        let _base = live_api::api_live_analyze_pcm(
+            State(state.clone()),
+            Json(live_api::AnalyzePcmRequest {
+                sample_rate: 48_000,
+                mode: "mmm".to_string(),
+                pcm_mic: make_pcm(0.08),
+                pcm_ref: None,
+                voice_dsp_disabled: true,
+                is_verification: false,
+            }),
+        )
+        .await
+        .expect("baseline analyze_pcm")
+        .0;
+
+        let verified = live_api::api_live_analyze_pcm(
+            State(state.clone()),
+            Json(live_api::AnalyzePcmRequest {
+                sample_rate: 48_000,
+                mode: "mmm".to_string(),
+                pcm_mic: make_pcm(0.05),
+                pcm_ref: None,
+                voice_dsp_disabled: true,
+                is_verification: true,
+            }),
+        )
+        .await
+        .expect("verification analyze_pcm")
+        .0;
+
+        assert!(verified.scan.verified_score_after.is_some());
+        assert!(verified.scan.verified_mag_db.is_some());
+        assert_eq!(verified.scan.verified_source.as_deref(), Some("measured_phone_mic"));
     }
 }

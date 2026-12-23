@@ -8,10 +8,14 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use openschroeder_core::drc::{anchor_target_curve, biquad_mag_db, rbj_biquad_coeffs, PerceptualDrcSolver};
+use openschroeder_core::drc::{
+    anchor_target_curve, biquad_mag_db, cepstrum_min_phase_split, rbj_biquad_coeffs,
+    PerceptualDrcSolver,
+};
 use openschroeder_core::measurement::{
-    build_farina_inverse, deconvolve_ess, estimate_and_correct_drift, frame_with_timing_chirps,
-    generate_novak_ess, lucky_mmm_stream, music_ltw_transfer_function,
+    build_farina_inverse, deconvolve_ess, detect_bsr_rattle, estimate_and_correct_drift,
+    frame_with_timing_chirps, generate_novak_ess, lucky_mmm_stream, music_ltw_transfer_function,
+    RattleSource,
 };
 use openschroeder_core::placement::{analyze_grade, GradeReport};
 use openschroeder_core::preference::{measure_lufs_ebur128, TasteParams};
@@ -33,8 +37,9 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 use crate::dsp_api::{
-    build_action_plan, run_virtual_scan, ActionPlan, BsrRattleSummary, EarlyReflectionSummary,
-    MagicModeSummary, RoomProfile, RoomSummary, VirtualScanRequest, VirtualScanResponse,
+    build_action_plan, format_knob_advice, normalize_speaker_type, run_virtual_scan, ActionPlan,
+    BsrRattleSummary, EarlyReflectionSummary, MagicModeSummary, RoomProfile, RoomSummary,
+    VirtualScanRequest, VirtualScanResponse,
 };
 use crate::{AppState, AudioBackendMode};
 
@@ -72,6 +77,7 @@ fn compute_level_dbfs(samples: &[f64]) -> (f64, f64) {
 }
 
 fn build_scan_from_curve(
+    data_source: &str,
     room_profile: &RoomProfile,
     freqs_hz: &[f64],
     mag_db: &[f64],
@@ -81,11 +87,14 @@ fn build_scan_from_curve(
     score_before: &SoundScoreCard,
     score_after: &SoundScoreCard,
     knobs_summary: String,
-    drift_ppm: f64,
+    drift_ppm: Option<f64>,
+    nmp_mask: Option<Vec<f64>>,
+    bsr_rattle: Option<BsrRattleSummary>,
+    grade: Option<GradeReport>,
+    room_knowledge_pct: Option<f64>,
     frames_kept: usize,
     frames_quarantined: usize,
     action_plan: ActionPlan,
-    ir_opt: Option<(&[f64], u32)>,
 ) -> VirtualScanResponse {
     let room = RoomGeometry {
         lx: room_profile.lx,
@@ -97,57 +106,42 @@ fn build_scan_from_curve(
     let mic = Vec3::new(room_profile.mic[0], room_profile.mic[1], room_profile.mic[2]);
     let rt60_est = room.sabine_rt60();
     let schroeder_hz = room.schroeder_freq(rt60_est).unwrap_or(200.0);
-    let sbir_notches = room.sbir_notches(spk, mic);
-    let early_reflections: Vec<EarlyReflectionSummary> = room
-        .ism_early_reflections(spk, mic, 2, 48_000, 0.08)
-        .map(|ism| {
-            ism.reflections
-                .iter()
-                .filter(|r| r.order >= 1)
-                .take(10)
-                .map(|r| EarlyReflectionSummary {
-                    order: r.order,
-                    delay_ms: round2(r.delay_ms),
-                    level_db_rel: round2(r.level_db_rel),
-                    wall: r.wall.clone(),
-                })
-                .collect()
-        })
-        .unwrap_or_default();
 
-    let grade = ir_opt
-        .and_then(|(ir, fs)| {
-            analyze_grade(ir, fs, room.volume_m3(), room.speed_of_sound, spk.dist(&mic), Some(rt60_est), None).ok()
-        })
-        .unwrap_or(GradeReport {
-            direct_index: 0,
-            t_m_target_s: rt60_est,
-            rt60_est_s: rt60_est,
-            c50_db: 0.0,
-            c80_db: 0.0,
-            c80_barron_db: 0.0,
-            ts_ms: 0.0,
-            flagged_reflections: vec![],
-            bs1116_15db_reflections: vec![],
-            overdamped_warning: false,
-            warnings: vec![],
-        });
-
-    let knowledge_pct = if frames_kept == 0 {
-        0.0
+    // Only compute geometry-derived wall reflections & SBIR when the user measured real room dims.
+    let (sbir_notches, early_reflections) = if room_profile.geometry_measured {
+        let notches = room.sbir_notches(spk, mic);
+        let refls = room
+            .ism_early_reflections(spk, mic, 2, 48_000, 0.08)
+            .map(|ism| {
+                ism.reflections
+                    .iter()
+                    .filter(|r| r.order >= 1)
+                    .take(10)
+                    .map(|r| EarlyReflectionSummary {
+                        order: r.order,
+                        delay_ms: round2(r.delay_ms),
+                        level_db_rel: round2(r.level_db_rel),
+                        wall: r.wall.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        (notches, refls)
     } else {
-        (100.0 * (1.0 - (-(frames_kept as f64) / 14.0).exp())).clamp(0.0, 99.0)
+        (vec![], vec![])
     };
-    let knobs = solve_analog_knobs(freqs_hz, mag_db, target_db).unwrap_or_else(|_| {
+
+    let mut knobs = solve_analog_knobs(freqs_hz, mag_db, target_db).unwrap_or_else(|_| {
         openschroeder_core::ux::AnalogKnobPlan {
             bass_notch_db: 0.0,
             treble_notch_db: 0.0,
             sub_gain_db: 0.0,
             sub_crossover_hz: 80.0,
             sub_phase_deg: 0,
-            summary: knobs_summary,
+            summary: knobs_summary.clone(),
         }
     });
+    knobs.summary = format_knob_advice(&knobs, &room_profile.speaker_type);
 
     let mut jargon_hits = Vec::new();
     for text in [
@@ -162,6 +156,8 @@ fn build_scan_from_curve(
     let jargon_clean = jargon_hits.is_empty();
 
     VirtualScanResponse {
+        data_source: data_source.to_string(),
+        is_simulated: data_source == "simulated_demo",
         magic: MagicModeSummary {
             sound_score: score_before.clone(),
             sound_score_after: score_after.clone(),
@@ -173,23 +169,14 @@ fn build_scan_from_curve(
         mag_db: mag_db.iter().map(|&v| round2(v)).collect(),
         target_db: target_db.iter().map(|&v| round2(v)).collect(),
         corrected_db: corrected_db.iter().map(|&v| round2(v)).collect(),
-        nmp_mask: vec![1.0; freqs_hz.len()],
-        drift_ppm: round2(drift_ppm),
+        nmp_mask: nmp_mask.map(|m| m.into_iter().map(round2).collect()),
+        drift_ppm: drift_ppm.map(round2),
         drift_target_ppm: 0.0,
-        bsr_rattle: BsrRattleSummary {
-            detected: false,
-            crest_db_max: 0.0,
-            kurtosis_max: 0.0,
-            f_exc_hz: None,
-            lag_ms: None,
-            extra_path_m: None,
-            source_type: None,
-            explanation: "Live room check complete — run the demo or laptop sweep for rattle diagnostics.".to_string(),
-        },
+        bsr_rattle,
         grade,
         sbir_notches,
         early_reflections,
-        room_knowledge_pct: round2(knowledge_pct),
+        room_knowledge_pct: room_knowledge_pct.map(round2),
         bark_quarantined_frames: frames_quarantined,
         total_frames: frames_kept + frames_quarantined,
         kept_frames: frames_kept,
@@ -206,6 +193,9 @@ fn build_scan_from_curve(
             mic: room_profile.mic,
         },
         action_plan: Some(action_plan),
+        verified_mag_db: None,
+        verified_score_after: None,
+        verified_source: None,
     }
 }
 
@@ -262,6 +252,8 @@ pub struct SetRoomRequest {
     pub lz: Option<f64>,
     pub speaker: Option<[f64; 3]>,
     pub mic: Option<[f64; 3]>,
+    pub geometry_measured: Option<bool>,
+    pub speaker_type: Option<String>,
 }
 
 pub async fn api_get_room(State(state): State<Arc<AppState>>) -> Json<RoomProfile> {
@@ -272,14 +264,17 @@ pub async fn api_set_room(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SetRoomRequest>,
 ) -> Json<RoomProfile> {
+    let existing = state.active_room.read().await.clone();
     let mut profile = if let Some(preset) = req.preset_name.as_deref() {
         if preset != "custom" {
-            RoomProfile::from_preset(preset)
+            let mut p = RoomProfile::from_preset(preset);
+            p.speaker_type = existing.speaker_type.clone();
+            p
         } else {
-            state.active_room.read().await.clone()
+            existing.clone()
         }
     } else {
-        state.active_room.read().await.clone()
+        existing.clone()
     };
 
     if req.lx.is_some() || req.ly.is_some() || req.lz.is_some() {
@@ -287,7 +282,18 @@ pub async fn api_set_room(
         let ly = req.ly.unwrap_or(profile.ly);
         let lz = req.lz.unwrap_or(profile.lz);
         let name = req.preset_name.as_deref().unwrap_or("custom");
+        let prev_type = profile.speaker_type.clone();
+        let prev_measured = profile.geometry_measured;
         profile = RoomProfile::from_dims(lx, ly, lz, name);
+        profile.speaker_type = prev_type;
+        profile.geometry_measured = req.geometry_measured.unwrap_or(prev_measured);
+    }
+
+    if let Some(gm) = req.geometry_measured {
+        profile.geometry_measured = gm;
+    }
+    if let Some(st) = req.speaker_type.as_deref() {
+        profile.speaker_type = normalize_speaker_type(st);
     }
 
     if let Some(spk) = req.speaker {
@@ -320,6 +326,8 @@ pub struct ProbeStartRequest {
     #[serde(default = "default_probe_rms")]
     pub rms: f32,
     pub output_device: Option<String>,
+    #[serde(default)]
+    pub keep_filter_active: bool,
 }
 
 fn default_probe_dur() -> f32 {
@@ -347,9 +355,9 @@ pub async fn api_live_probe_start(
         }));
     }
 
-    // Pause live EQ before measuring so we capture the raw room without double-EQ.
+    // Pause live EQ before measuring the raw room (unless running a post-EQ verification pass).
     let mut paused_filter = false;
-    if pipewire_correction_status().live_active {
+    if !req.keep_filter_active && pipewire_correction_status().live_active {
         let _ = tokio::task::spawn_blocking(bypass_pipewire_correction).await;
         paused_filter = true;
     }
@@ -489,6 +497,8 @@ pub struct CaptureSweepRequest {
     pub inject_rattle: bool,
     #[serde(default = "default_drift")]
     pub drift_ppm: f64,
+    #[serde(default)]
+    pub keep_filter_active: bool,
 }
 
 fn default_true() -> bool {
@@ -509,7 +519,7 @@ pub struct CaptureSweepResponse {
     pub message: String,
     pub score_before: f64,
     pub score_after: f64,
-    pub drift_ppm: f64,
+    pub drift_ppm: Option<f64>,
     pub bark_quarantined_frames: usize,
     pub biquads: Vec<BiquadBand>,
     pub preamp_db: f64,
@@ -560,6 +570,7 @@ pub async fn api_live_capture_sweep(
                 &corr,
                 -22.0,
                 -6.0,
+                true,
             )
         });
         let resp = CaptureSweepResponse {
@@ -590,19 +601,33 @@ pub async fn api_live_capture_sweep(
         return Ok(Json(resp));
     }
 
-    // Pause live EQ before measuring the raw room.
-    if pipewire_correction_status().live_active {
+    // Pause live EQ before measuring the raw room (unless running a post-EQ verification pass).
+    let keep_filter = req.keep_filter_active;
+    if !keep_filter && pipewire_correction_status().live_active {
         let _ = tokio::task::spawn_blocking(bypass_pipewire_correction).await;
     }
+
+    let existing_baseline = if keep_filter {
+        state.last_scan.read().await.clone()
+    } else {
+        None
+    };
 
     // Live hardware cpal duplex capture
     let in_dev = req.input_device.clone();
     let out_dev = req.output_device.clone();
     let (resp, scan, corr) = tokio::task::spawn_blocking(move || {
         let fs = 48_000_u32;
+        let f_min = room.speaker_f_min_hz();
         let (ess, ess_meta) = generate_novak_ess(fs, 30.0, 18_000.0, 2.0, 0.25);
-        let (mut tx_f64, tx_meta) = frame_with_timing_chirps(&ess, fs, 0.2, 0.5);
-        tx_f64.resize(tx_f64.len() + (0.15 * fs as f64) as usize, 0.0);
+        let (framed, tx_meta) = frame_with_timing_chirps(&ess, fs, 0.2, 0.5);
+        // Pad 150 ms silence on BOTH ends so hardware fade-in/out never truncates timing chirps.
+        let lead_pad = (0.15 * fs as f64) as usize;
+        let tail_pad = (0.15 * fs as f64) as usize;
+        let mut tx_f64 = Vec::with_capacity(lead_pad + framed.len() + tail_pad);
+        tx_f64.resize(lead_pad, 0.0);
+        tx_f64.extend_from_slice(&framed);
+        tx_f64.resize(tx_f64.len() + tail_pad, 0.0);
         let tx_f32: Vec<f32> = tx_f64.iter().map(|&v| v as f32).collect();
 
         let cap = run_cpal_duplex_capture(&tx_f32, fs, in_dev.as_deref(), out_dev.as_deref())
@@ -611,19 +636,31 @@ pub async fn api_live_capture_sweep(
         if cap.howling_tripped {
             return Err("Safety stop: feedback howling detected and muted automatically (< 30 ms).".to_string());
         }
-        let min_len = tx_f64.len().saturating_sub((0.08 * fs as f64) as usize);
+        let min_len = framed.len().saturating_sub((0.08 * fs as f64) as usize);
         if cap.samples.len() < min_len {
             return Err("Audio capture ended slightly early — wait a moment and try the sweep again.".to_string());
         }
 
         let (rms_dbfs, peak_dbfs) = compute_level_dbfs(&cap.samples);
         let (aligned, drift_info) = estimate_and_correct_drift(&cap.samples, &tx_meta, cap.sample_rate);
-        let start = tx_meta.ess_start.min(aligned.len());
-        let end = (start + tx_meta.ess_len + (0.3 * cap.sample_rate as f64) as usize).min(aligned.len());
+        // Reject implausible sync locks (e.g., reflection locking > 500 ppm on single-device loopback).
+        let drift_ok = drift_info.aligned
+            && drift_info.drift_ppm.abs() <= 500.0
+            && drift_info.pre_peak > 1e-4
+            && drift_info.post_peak > 1e-4;
         let inv = build_farina_inverse(None, &ess_meta);
-        let (ir, peak_idx) = deconvolve_ess(&aligned[start..end], &inv);
+        let (ess_slice, drift_opt, ir, peak_idx) = if drift_ok {
+            let start = tx_meta.ess_start.min(aligned.len());
+            let end = (start + tx_meta.ess_len + (0.3 * cap.sample_rate as f64) as usize).min(aligned.len());
+            let sl = &aligned[start..end];
+            let (ir_out, pk) = deconvolve_ess(sl, &inv);
+            (sl.to_vec(), Some(round2(drift_info.drift_ppm)), ir_out, pk)
+        } else {
+            let (ir_out, pk) = deconvolve_ess(&cap.samples, &inv);
+            (cap.samples.clone(), None, ir_out, pk)
+        };
 
-        let freqs = log_freqs(96, 30.0, 16_000.0);
+        let freqs = log_freqs(96, f_min, 16_000.0);
         let h_fdw = openschroeder_core::drc::fdw_response(
             &ir,
             peak_idx,
@@ -657,18 +694,103 @@ pub async fn api_live_capture_sweep(
 
         let before = compute_sound_score(&freqs, &mag_db, &anchored).map_err(|e| e.to_string())?;
         let after = compute_sound_score(&freqs, &corrected_db, &anchored).map_err(|e| e.to_string())?;
-        let knobs = solve_analog_knobs(&freqs, &mag_db, &anchored).map_err(|e| e.to_string())?;
-        let action_plan = build_action_plan(&room, &before, &after, &knobs, &corr, rms_dbfs, peak_dbfs);
+        let mut knobs = solve_analog_knobs(&freqs, &mag_db, &anchored).map_err(|e| e.to_string())?;
+        knobs.summary = format_knob_advice(&knobs, &room.speaker_type);
+        let action_plan = build_action_plan(&room, &before, &after, &knobs, &corr, rms_dbfs, peak_dbfs, false);
+
+        let crop_start = peak_idx.saturating_sub((0.015 * cap.sample_rate as f64) as usize);
+        let crop_end = (peak_idx + (0.35 * cap.sample_rate as f64) as usize).min(ir.len());
+        let ir_crop = &ir[crop_start..crop_end];
+
+        // Real BSR rattle detection on captured sweep + IR.
+        let rattle_report = detect_bsr_rattle(
+            &ess_slice[..ess_meta.n_samples.min(ess_slice.len())],
+            &ir,
+            &ess_meta,
+            cap.sample_rate,
+        );
+        let bsr_rattle = {
+            let first = rattle_report.events.first();
+            let source_str = rattle_report.source_type.map(|s| match s {
+                RattleSource::SpeakerDefect => "SpeakerDefect".to_string(),
+                RattleSource::RoomRattle => "RoomRattle".to_string(),
+            });
+            let explanation = if rattle_report.detected {
+                let extra = rattle_report.extra_path_m.unwrap_or(0.0);
+                match rattle_report.source_type {
+                    Some(RattleSource::SpeakerDefect) => format!(
+                        "Cabinet or driver buzz near {:.0} Hz (lag {:.1} ms).",
+                        rattle_report.f_exc_hz.unwrap_or(68.0),
+                        first.map(|e| e.lag_ms).unwrap_or(0.0)
+                    ),
+                    Some(RattleSource::RoomRattle) => format!(
+                        "Window/cabinet rattle detected +{extra:.2} m from speaker (near {:.0} Hz).",
+                        rattle_report.f_exc_hz.unwrap_or(68.0)
+                    ),
+                    None => "Resonant rattle burst detected.".to_string(),
+                }
+            } else {
+                "Measured clean — no rattle bursts detected in your room.".to_string()
+            };
+            Some(BsrRattleSummary {
+                detected: rattle_report.detected,
+                crest_db_max: round2(rattle_report.crest_db_max),
+                kurtosis_max: round2(rattle_report.kurtosis_max),
+                f_exc_hz: rattle_report.f_exc_hz.map(round2),
+                lag_ms: first.map(|e| round2(e.lag_ms)),
+                extra_path_m: rattle_report.extra_path_m.map(round2),
+                source_type: source_str,
+                explanation,
+            })
+        };
+
+        // Real cepstrum NMP null mask on the cropped IR.
+        let n_fft = (4 * ir_crop.len()).max(4096).next_power_of_two();
+        let nmp_mask = cepstrum_min_phase_split(ir_crop, Some(n_fft)).ok().and_then(|(h_min_full, _)| {
+            let half = n_fft / 2;
+            let h_min_sub: Vec<_> = freqs
+                .iter()
+                .map(|&f| {
+                    let pos = (f * n_fft as f64 / cap.sample_rate as f64).clamp(0.0, half as f64);
+                    let i0 = pos.floor() as usize;
+                    let i1 = (i0 + 1).min(half);
+                    let t = pos - i0 as f64;
+                    h_min_full[i0] * (1.0 - t) + h_min_full[i1] * t
+                })
+                .collect();
+            openschroeder_core::drc::nmp_null_mask(&freqs, &h_fdw, &h_min_sub, None).ok()
+        });
+
+        // Real ITU-R BS.1116 / GRADE room acoustics metrics from the measured IR.
+        let room_geom = RoomGeometry {
+            lx: room.lx,
+            ly: room.ly,
+            lz: room.lz,
+            ..RoomGeometry::default()
+        };
+        let spk = Vec3::new(room.speaker[0], room.speaker[1], room.speaker[2]);
+        let mic = Vec3::new(room.mic[0], room.mic[1], room.mic[2]);
+        let grade = analyze_grade(
+            ir_crop,
+            cap.sample_rate,
+            room_geom.volume_m3(),
+            room_geom.speed_of_sound,
+            spk.dist(&mic),
+            Some(room_geom.sabine_rt60()),
+            None,
+        )
+        .ok();
 
         let message = if cap.clipped {
             "Captured, but volume was a bit loud — turn down slightly and try again for best results.".to_string()
+        } else if keep_filter {
+            format!("Verified live through active filter on '{}' -> '{}'.", cap.output_device, cap.input_device)
         } else {
             format!("Live capture complete on '{}' -> '{}'.", cap.output_device, cap.input_device)
         };
 
-        let crop_start = peak_idx.saturating_sub((0.015 * cap.sample_rate as f64) as usize);
-        let crop_end = (peak_idx + (0.35 * cap.sample_rate as f64) as usize).min(ir.len());
-        let scan = build_scan_from_curve(
+        let mut scan = build_scan_from_curve(
+            "measured_laptop_sweep",
             &room,
             &freqs,
             &mag_db,
@@ -678,12 +800,27 @@ pub async fn api_live_capture_sweep(
             &before,
             &after,
             knobs.summary.clone(),
-            drift_info.drift_ppm,
+            drift_opt,
+            nmp_mask,
+            bsr_rattle,
+            grade,
+            Some(100.0),
             96,
             0,
             action_plan.clone(),
-            Some((&ir[crop_start..crop_end], cap.sample_rate)),
         );
+
+        let mut maybe_updated_corr = Some(corr.clone());
+        if let Some(mut baseline) = existing_baseline {
+            let ver_mag = interp_mag(&freqs, &mag_db, &baseline.freqs_hz);
+            if let Ok(ver_score) = compute_sound_score(&baseline.freqs_hz, &ver_mag, &baseline.target_db) {
+                baseline.verified_mag_db = Some(ver_mag.into_iter().map(round2).collect());
+                baseline.verified_score_after = Some(ver_score);
+                baseline.verified_source = Some("measured_laptop_sweep".to_string());
+                scan = baseline;
+                maybe_updated_corr = None;
+            }
+        }
 
         let resp = CaptureSweepResponse {
             mode_used: "live".to_string(),
@@ -692,9 +829,13 @@ pub async fn api_live_capture_sweep(
             clipped: cap.clipped,
             howling_tripped: cap.howling_tripped,
             message,
-            score_before: before.score,
-            score_after: after.score,
-            drift_ppm: drift_info.drift_ppm,
+            score_before: scan.magic.sound_score.score,
+            score_after: scan
+                .verified_score_after
+                .as_ref()
+                .map(|s| s.score)
+                .unwrap_or(after.score),
+            drift_ppm: drift_opt,
             bark_quarantined_frames: 0,
             biquads: corr.channels[0].biquads.clone(),
             preamp_db: corr.preamp_db,
@@ -709,14 +850,20 @@ pub async fn api_live_capture_sweep(
             scan: scan.clone(),
         };
 
-        Ok::<(CaptureSweepResponse, VirtualScanResponse, CanonicalCorrection), String>((resp, scan, corr))
+        Ok::<(CaptureSweepResponse, VirtualScanResponse, Option<CanonicalCorrection>), String>((
+            resp,
+            scan,
+            maybe_updated_corr,
+        ))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
 
     *state.last_scan.write().await = Some(scan);
-    *state.last_correction.write().await = Some(corr);
+    if let Some(c) = corr {
+        *state.last_correction.write().await = Some(c);
+    }
     Ok(Json(resp))
 }
 
@@ -733,6 +880,8 @@ pub struct AnalyzePcmRequest {
     pub pcm_ref: Option<Vec<f32>>,
     #[serde(default = "default_true")]
     pub voice_dsp_disabled: bool,
+    #[serde(default)]
+    pub is_verification: bool,
 }
 
 fn default_mmm_mode() -> String {
@@ -773,11 +922,29 @@ pub async fn api_live_analyze_pcm(
 
     let taste = *state.active_taste.read().await;
     let room = state.active_room.read().await.clone();
+    let existing_baseline = if req.is_verification {
+        state.last_scan.read().await.clone()
+    } else {
+        None
+    };
 
-    let (resp, scan, corr) = tokio::task::spawn_blocking(move || analyze_pcm_inner(&req, &taste, &room))
+    let (mut resp, mut scan, corr) = tokio::task::spawn_blocking(move || analyze_pcm_inner(&req, &taste, &room))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    if let Some(mut baseline) = existing_baseline {
+        let ver_mag = interp_mag(&resp.freqs_hz, &resp.mag_db, &baseline.freqs_hz);
+        if let Ok(ver_score) = compute_sound_score(&baseline.freqs_hz, &ver_mag, &baseline.target_db) {
+            baseline.verified_mag_db = Some(ver_mag.into_iter().map(round2).collect());
+            baseline.verified_score_after = Some(ver_score);
+            baseline.verified_source = Some("measured_phone_mic".to_string());
+            scan = baseline.clone();
+            resp.scan = baseline;
+            *state.last_scan.write().await = Some(scan);
+            return Ok(Json(resp));
+        }
+    }
 
     *state.last_scan.write().await = Some(scan);
     *state.last_correction.write().await = Some(corr);
@@ -806,6 +973,7 @@ fn analyze_pcm_inner(
         );
     }
 
+    let f_min = room.speaker_f_min_hz();
     let nfft = if mic.len() >= 4096 { 2048 } else { 1024 };
     let (freqs_hz, mag_db, frames_kept, frames_quarantined) =
         if req.mode == "music" && ref_opt.is_some() {
@@ -816,7 +984,7 @@ fn analyze_pcm_inner(
                 .iter()
                 .zip(ltf.mag_db.iter())
                 .zip(ltf.valid.iter())
-                .filter(|((&f, &m), &ok)| ok && f >= 35.0 && f <= 16_000.0 && m.is_finite())
+                .filter(|((&f, &m), &ok)| ok && f >= f_min && f <= 16_000.0 && m.is_finite())
                 .map(|((&f, &m), _)| (f, m))
                 .collect();
             if pairs.len() < 8 {
@@ -824,7 +992,7 @@ fn analyze_pcm_inner(
                     .freqs
                     .iter()
                     .zip(ltf.mag_db.iter())
-                    .filter(|(&f, &m)| f >= 35.0 && f <= 16_000.0 && m.is_finite())
+                    .filter(|(&f, &m)| f >= f_min && f <= 16_000.0 && m.is_finite())
                     .map(|(&f, &m)| (f, m))
                     .collect();
             }
@@ -836,13 +1004,13 @@ fn analyze_pcm_inner(
             let mut fs_out = Vec::new();
             let mut ms_out = Vec::new();
             for (&f, &p) in mmm.freqs.iter().zip(mmm.psd.iter()) {
-                if (35.0..=16_000.0).contains(&f) && p.is_finite() {
+                if (f_min..=16_000.0).contains(&f) && p.is_finite() {
                     fs_out.push(f);
                     ms_out.push(10.0 * p.max(1e-18).log10());
                 }
             }
-            // Downsample cleanly to ~96 log-spaced bins if large
-            let grid = log_freqs(96, 35.0, 16_000.0);
+            // Downsample cleanly to ~96 log-spaced bins starting at the speaker's real floor.
+            let grid = log_freqs(96, f_min, 16_000.0);
             let interp = interp_mag(&fs_out, &ms_out, &grid);
             (grid, interp, mmm.n_frames_kept, mmm.quarantined_indices.len())
         };
@@ -877,8 +1045,9 @@ fn analyze_pcm_inner(
 
     let score_before = compute_sound_score(&freqs_hz, &mag_norm, &anchored).map_err(|e| e.to_string())?;
     let score_after = compute_sound_score(&freqs_hz, &corrected_db, &anchored).map_err(|e| e.to_string())?;
-    let knobs = solve_analog_knobs(&freqs_hz, &mag_norm, &anchored).map_err(|e| e.to_string())?;
-    let action_plan = build_action_plan(room, &score_before, &score_after, &knobs, &corr, rms_dbfs, peak_dbfs);
+    let mut knobs = solve_analog_knobs(&freqs_hz, &mag_norm, &anchored).map_err(|e| e.to_string())?;
+    knobs.summary = format_knob_advice(&knobs, &room.speaker_type);
+    let action_plan = build_action_plan(room, &score_before, &score_after, &knobs, &corr, rms_dbfs, peak_dbfs, false);
 
     if action_plan.signal_quality != "good" {
         warnings.insert(0, action_plan.quality_hint.clone());
@@ -892,7 +1061,9 @@ fn analyze_pcm_inner(
             .iter()
             .all(|a| find_banned_jargon(&a.title).is_empty() && find_banned_jargon(&a.detail).is_empty());
 
+    // Phone mic has no synchronized speaker reference: keep unmeasured sweep fields strictly `None`.
     let scan = build_scan_from_curve(
+        "measured_phone_mic",
         room,
         &freqs_hz,
         &mag_norm,
@@ -902,11 +1073,14 @@ fn analyze_pcm_inner(
         &score_before,
         &score_after,
         knobs.summary.clone(),
-        0.0,
+        None,
+        None,
+        None,
+        None,
+        None,
         frames_kept,
         frames_quarantined,
         action_plan.clone(),
-        None,
     );
 
     Ok((
@@ -927,57 +1101,10 @@ fn analyze_pcm_inner(
             preamp_db: corr.preamp_db,
             jargon_clean,
             action_plan,
-            scan,
+            scan: scan.clone(),
         },
-        scan_clone_helper(
-            room,
-            &freqs_hz,
-            &mag_norm,
-            &anchored,
-            &corrected_db,
-            &corr,
-            frames_kept,
-            frames_quarantined,
-            rms_dbfs,
-            peak_dbfs,
-            &taste,
-        )?,
+        scan,
         corr,
-    ))
-}
-
-fn scan_clone_helper(
-    room: &RoomProfile,
-    freqs_hz: &[f64],
-    mag_norm: &[f64],
-    anchored: &[f64],
-    corrected_db: &[f64],
-    corr: &CanonicalCorrection,
-    frames_kept: usize,
-    frames_quarantined: usize,
-    rms_dbfs: f64,
-    peak_dbfs: f64,
-    _taste: &TasteParams,
-) -> Result<VirtualScanResponse, String> {
-    let score_before = compute_sound_score(freqs_hz, mag_norm, anchored).map_err(|e| e.to_string())?;
-    let score_after = compute_sound_score(freqs_hz, corrected_db, anchored).map_err(|e| e.to_string())?;
-    let knobs = solve_analog_knobs(freqs_hz, mag_norm, anchored).map_err(|e| e.to_string())?;
-    let action_plan = build_action_plan(room, &score_before, &score_after, &knobs, corr, rms_dbfs, peak_dbfs);
-    Ok(build_scan_from_curve(
-        room,
-        freqs_hz,
-        mag_norm,
-        anchored,
-        corrected_db,
-        corr,
-        &score_before,
-        &score_after,
-        knobs.summary,
-        0.0,
-        frames_kept,
-        frames_quarantined,
-        action_plan,
-        None,
     ))
 }
 

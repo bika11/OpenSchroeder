@@ -90,3 +90,13 @@ Ephemeral inbox capturing **mistakes, friction, measurement surprises, and repea
 - **root_cause:** `pre_max` subtracted `0.99 * delta_n_tx`, which allowed `n1_int` to land closer to the end than `delta_n_tx - margin`, making `p_hi <= p_lo`.
 - **proposed_fix:** Compute `margin` first, set `min_post_room = delta_n_tx.saturating_sub(margin).saturating_add(1)`, clamp `pre_max`, return an unaligned `DriftInfo` gracefully if `p_hi <= p_lo`, and guard with `test_drift_does_not_panic_on_late_peak_or_short_tail`.
 - **status:** promoted:crates/dsp-core/src/measurement/drift.rs
+
+### L-20261223-07 — Pre-loaded demo room and unlabeled modeled/predicted numbers mislead users
+- **date:** 2026-12-23
+- **category:** workflow
+- **severity:** critical
+- **occurrences:** 1
+- **external_signal:** User called out that displayed data felt fabricated; audit found `app.js` silently auto-ran `/api/virtual/scan` on boot, `analyze-pcm` filled assumed room defaults/subwoofer tips, `After` score was math-predicted instead of re-measured, and live sweep accepted bogus `4929.7 ppm` drift.
+- **root_cause:** Missing provenance contract (`measured` vs `predicted` vs `unmeasured` vs `simulated_demo`), eager demo boot, and missing speaker-type/geometry gating.
+- **proposed_fix:** Promote `.agents/rules/measurement-honesty.md`, boot clean without demo data, gate geometry/subwoofer tips on explicit user input, make unmeasured fields `Option<...>`, reject `|drift_ppm| > 500`, add real post-EQ verify pass, and guard with honesty unit tests.
+- **status:** promoted:.agents/rules/measurement-honesty.md

@@ -1436,3 +1436,48 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* Measurement Honesty: Provenance Banner & Verified Live Curve */
+.provenance-banner {
+  margin-bottom: 14px;
+  padding: 11px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: rgba(255, 255, 255, 0.04);
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text);
+}
+.provenance-banner.is-empty {
+  color: var(--text-muted);
+}
+.provenance-banner.is-measured {
+  border-color: rgba(45, 212, 191, 0.5);
+  background: rgba(45, 212, 191, 0.12);
+  color: var(--teal);
+}
+.provenance-banner.is-verified {
+  border-color: rgba(74, 222, 128, 0.55);
+  background: rgba(74, 222, 128, 0.14);
+  color: #4ade80;
+}
+.provenance-banner.is-simulated {
+  border-color: rgba(245, 166, 35, 0.55);
+  background: rgba(245, 166, 35, 0.14);
+  color: var(--amber);
+}
+.room-dims-status {
+  margin-left: auto;
+  font-size: 0.76rem;
+  color: var(--text-muted);
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px dashed var(--border-strong);
+}
+.sw-verified {
+  background: #4ade80;
+}
+.seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
