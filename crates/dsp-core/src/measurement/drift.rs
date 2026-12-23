@@ -263,20 +263,33 @@ pub fn estimate_and_correct_drift(
     let mut corr = irfft_f64(&prod, nfft);
     corr.truncate(y.len().saturating_sub(chirp_len).saturating_add(1).max(1));
 
-    // Locate pre-chirp in leading region leaving room for post-chirp.
-    let pre_max = corr
-        .len()
-        .saturating_sub((delta_n_tx as f64 * 0.99) as usize)
-        .max(1);
+    // Locate pre-chirp leaving guaranteed room for the post-chirp search window.
+    let margin = ((0.005 * delta_n_tx as f64).round() as usize)
+        .max((0.01 * fs as f64).round() as usize);
+    let min_post_room = delta_n_tx.saturating_sub(margin).saturating_add(1);
+    let pre_max = corr.len().saturating_sub(min_post_room).max(1);
     let n1_int = argmax_val(&corr[..pre_max]);
     let n1 = sinc_parabolic_peak(&corr, n1_int, 16, 16);
 
-    // Locate post-chirp within ±0.5% of delta_n_tx around n1 + delta_n_tx.
-    let margin = ((0.005 * delta_n_tx as f64).round() as usize)
-        .max((0.01 * fs as f64).round() as usize);
+    // Locate post-chirp within ±margin around n1 + delta_n_tx; degrade gracefully if empty.
     let p_lo = (n1_int + delta_n_tx).saturating_sub(margin);
     let p_hi = (n1_int + delta_n_tx + margin + 1).min(corr.len());
-    assert!(p_hi > p_lo, "post-chirp search window is empty");
+    if p_hi <= p_lo {
+        return (
+            y.to_vec(),
+            DriftInfo {
+                rho: 1.0,
+                drift_ppm: 0.0,
+                n1,
+                n2: n1 + delta_n_tx as f64,
+                pre_peak: corr.get(n1_int).copied().unwrap_or(0.0).abs(),
+                post_peak: 0.0,
+                post_peak_drop_db: 0.0,
+                fs,
+                aligned: false,
+            },
+        );
+    }
     let n2_rel = argmax_val(&corr[p_lo..p_hi]);
     let n2_int = p_lo + n2_rel;
     let n2 = sinc_parabolic_peak(&corr, n2_int, 16, 16);

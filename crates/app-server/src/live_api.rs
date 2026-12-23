@@ -1,5 +1,6 @@
 //! Live audio capture, phone/browser PCM analysis, musical audition stems,
-//! live music-program tuning, and 1-click PipeWire apply/bypass handlers.
+//! live music-program tuning, soft pink-noise probe playback, room profile,
+//! and 1-click live PipeWire apply/bypass handlers.
 
 use axum::{
     extract::{Path, Query, State},
@@ -12,28 +13,200 @@ use openschroeder_core::measurement::{
     build_farina_inverse, deconvolve_ess, estimate_and_correct_drift, frame_with_timing_chirps,
     generate_novak_ess, lucky_mmm_stream, music_ltw_transfer_function,
 };
+use openschroeder_core::placement::{analyze_grade, GradeReport};
 use openschroeder_core::preference::{measure_lufs_ebur128, TasteParams};
 use openschroeder_core::traits::DrcSolver;
-use openschroeder_core::types::{BiquadBand, BiquadKind, CanonicalChannelCorrection, CanonicalCorrection};
+use openschroeder_core::types::{
+    BiquadBand, BiquadKind, CanonicalChannelCorrection, CanonicalCorrection, RoomGeometry, Vec3,
+};
 use openschroeder_core::ux::{
     compute_sound_score, encode_stereo_wav_pcm16, find_banned_jargon, render_lufs_matched_pair,
     render_taste_stem, solve_analog_knobs, synthesize_stem, AuditionStem, SoundScoreCard,
 };
 use openschroeder_io::{
     apply_pipewire_correction, bypass_pipewire_correction, capture_pipewire_monitor_pair,
-    pipewire_correction_status, run_cpal_duplex_capture, PipeWireApplyStatus,
+    generate_soft_pink_noise, pipewire_correction_status, run_cpal_duplex_capture,
+    PipeWireApplyStatus, ProbeStatus,
 };
 use openschroeder_virtual_rig::{AcousticPlant, PlantConfig};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-use crate::dsp_api::{run_virtual_scan, VirtualScanRequest};
-use crate::{AudioBackendMode, AppState};
+use crate::dsp_api::{
+    build_action_plan, run_virtual_scan, ActionPlan, BsrRattleSummary, EarlyReflectionSummary,
+    MagicModeSummary, RoomProfile, RoomSummary, VirtualScanRequest, VirtualScanResponse,
+};
+use crate::{AppState, AudioBackendMode};
+
+fn round2(v: f64) -> f64 {
+    if v.is_finite() {
+        (v * 100.0).round() / 100.0
+    } else {
+        0.0
+    }
+}
 
 fn log_freqs(n: usize, f_lo: f64, f_hi: f64) -> Vec<f64> {
     (0..n)
         .map(|i| f_lo * (f_hi / f_lo).powf(i as f64 / (n.saturating_sub(1).max(1)) as f64))
         .collect()
+}
+
+fn compute_level_dbfs(samples: &[f64]) -> (f64, f64) {
+    if samples.is_empty() {
+        return (-96.0, -96.0);
+    }
+    let mut sum_sq = 0.0_f64;
+    let mut peak = 0.0_f64;
+    for &s in samples {
+        let a = s.abs();
+        if a > peak {
+            peak = a;
+        }
+        sum_sq += s * s;
+    }
+    let rms = (sum_sq / samples.len() as f64).sqrt();
+    let rms_db = 20.0 * rms.max(1e-5).log10();
+    let peak_db = 20.0 * peak.max(1e-5).log10();
+    (round2(rms_db), round2(peak_db))
+}
+
+fn build_scan_from_curve(
+    room_profile: &RoomProfile,
+    freqs_hz: &[f64],
+    mag_db: &[f64],
+    target_db: &[f64],
+    corrected_db: &[f64],
+    corr: &CanonicalCorrection,
+    score_before: &SoundScoreCard,
+    score_after: &SoundScoreCard,
+    knobs_summary: String,
+    drift_ppm: f64,
+    frames_kept: usize,
+    frames_quarantined: usize,
+    action_plan: ActionPlan,
+    ir_opt: Option<(&[f64], u32)>,
+) -> VirtualScanResponse {
+    let room = RoomGeometry {
+        lx: room_profile.lx,
+        ly: room_profile.ly,
+        lz: room_profile.lz,
+        ..RoomGeometry::default()
+    };
+    let spk = Vec3::new(room_profile.speaker[0], room_profile.speaker[1], room_profile.speaker[2]);
+    let mic = Vec3::new(room_profile.mic[0], room_profile.mic[1], room_profile.mic[2]);
+    let rt60_est = room.sabine_rt60();
+    let schroeder_hz = room.schroeder_freq(rt60_est).unwrap_or(200.0);
+    let sbir_notches = room.sbir_notches(spk, mic);
+    let early_reflections: Vec<EarlyReflectionSummary> = room
+        .ism_early_reflections(spk, mic, 2, 48_000, 0.08)
+        .map(|ism| {
+            ism.reflections
+                .iter()
+                .filter(|r| r.order >= 1)
+                .take(10)
+                .map(|r| EarlyReflectionSummary {
+                    order: r.order,
+                    delay_ms: round2(r.delay_ms),
+                    level_db_rel: round2(r.level_db_rel),
+                    wall: r.wall.clone(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let grade = ir_opt
+        .and_then(|(ir, fs)| {
+            analyze_grade(ir, fs, room.volume_m3(), room.speed_of_sound, spk.dist(&mic), Some(rt60_est), None).ok()
+        })
+        .unwrap_or(GradeReport {
+            direct_index: 0,
+            t_m_target_s: rt60_est,
+            rt60_est_s: rt60_est,
+            c50_db: 0.0,
+            c80_db: 0.0,
+            c80_barron_db: 0.0,
+            ts_ms: 0.0,
+            flagged_reflections: vec![],
+            bs1116_15db_reflections: vec![],
+            overdamped_warning: false,
+            warnings: vec![],
+        });
+
+    let knowledge_pct = if frames_kept == 0 {
+        0.0
+    } else {
+        (100.0 * (1.0 - (-(frames_kept as f64) / 14.0).exp())).clamp(0.0, 99.0)
+    };
+    let knobs = solve_analog_knobs(freqs_hz, mag_db, target_db).unwrap_or_else(|_| {
+        openschroeder_core::ux::AnalogKnobPlan {
+            bass_notch_db: 0.0,
+            treble_notch_db: 0.0,
+            sub_gain_db: 0.0,
+            sub_crossover_hz: 80.0,
+            sub_phase_deg: 0,
+            summary: knobs_summary,
+        }
+    });
+
+    let mut jargon_hits = Vec::new();
+    for text in [
+        score_before.quick_win.title.as_str(),
+        score_before.quick_win.action.as_str(),
+        knobs.summary.as_str(),
+    ] {
+        jargon_hits.extend(find_banned_jargon(text));
+    }
+    jargon_hits.sort_unstable();
+    jargon_hits.dedup();
+    let jargon_clean = jargon_hits.is_empty();
+
+    VirtualScanResponse {
+        magic: MagicModeSummary {
+            sound_score: score_before.clone(),
+            sound_score_after: score_after.clone(),
+            analog_knobs: knobs,
+            jargon_clean,
+            jargon_hits,
+        },
+        freqs_hz: freqs_hz.iter().map(|&v| round2(v)).collect(),
+        mag_db: mag_db.iter().map(|&v| round2(v)).collect(),
+        target_db: target_db.iter().map(|&v| round2(v)).collect(),
+        corrected_db: corrected_db.iter().map(|&v| round2(v)).collect(),
+        nmp_mask: vec![1.0; freqs_hz.len()],
+        drift_ppm: round2(drift_ppm),
+        drift_target_ppm: 0.0,
+        bsr_rattle: BsrRattleSummary {
+            detected: false,
+            crest_db_max: 0.0,
+            kurtosis_max: 0.0,
+            f_exc_hz: None,
+            lag_ms: None,
+            extra_path_m: None,
+            source_type: None,
+            explanation: "Live room check complete — run the demo or laptop sweep for rattle diagnostics.".to_string(),
+        },
+        grade,
+        sbir_notches,
+        early_reflections,
+        room_knowledge_pct: round2(knowledge_pct),
+        bark_quarantined_frames: frames_quarantined,
+        total_frames: frames_kept + frames_quarantined,
+        kept_frames: frames_kept,
+        biquads: corr.channels.first().map(|c| c.biquads.clone()).unwrap_or_default(),
+        preamp_db: round2(corr.preamp_db),
+        headroom_loss_db: round2(corr.estimated_headroom_loss_db),
+        room: RoomSummary {
+            lx: room_profile.lx,
+            ly: room_profile.ly,
+            lz: room_profile.lz,
+            schroeder_hz: round2(schroeder_hz),
+            rt60_s: round2(rt60_est),
+            speaker: room_profile.speaker,
+            mic: room_profile.mic,
+        },
+        action_plan: Some(action_plan),
+    }
 }
 
 fn default_demo_correction() -> CanonicalCorrection {
@@ -75,6 +248,146 @@ fn default_demo_correction() -> CanonicalCorrection {
             invert_polarity: false,
         }],
     }
+}
+
+// ---------------------------------------------------------------------------
+// 0. Room Profile (`GET /api/room`, `POST /api/room`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct SetRoomRequest {
+    pub preset_name: Option<String>,
+    pub lx: Option<f64>,
+    pub ly: Option<f64>,
+    pub lz: Option<f64>,
+    pub speaker: Option<[f64; 3]>,
+    pub mic: Option<[f64; 3]>,
+}
+
+pub async fn api_get_room(State(state): State<Arc<AppState>>) -> Json<RoomProfile> {
+    Json(state.active_room.read().await.clone())
+}
+
+pub async fn api_set_room(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetRoomRequest>,
+) -> Json<RoomProfile> {
+    let mut profile = if let Some(preset) = req.preset_name.as_deref() {
+        if preset != "custom" {
+            RoomProfile::from_preset(preset)
+        } else {
+            state.active_room.read().await.clone()
+        }
+    } else {
+        state.active_room.read().await.clone()
+    };
+
+    if req.lx.is_some() || req.ly.is_some() || req.lz.is_some() {
+        let lx = req.lx.unwrap_or(profile.lx);
+        let ly = req.ly.unwrap_or(profile.ly);
+        let lz = req.lz.unwrap_or(profile.lz);
+        let name = req.preset_name.as_deref().unwrap_or("custom");
+        profile = RoomProfile::from_dims(lx, ly, lz, name);
+    }
+
+    if let Some(spk) = req.speaker {
+        profile.speaker = [
+            round2(spk[0].clamp(0.2, profile.lx - 0.2)),
+            round2(spk[1].clamp(0.2, profile.ly - 0.2)),
+            round2(spk[2].clamp(0.2, profile.lz - 0.2)),
+        ];
+    }
+    if let Some(mic) = req.mic {
+        profile.mic = [
+            round2(mic[0].clamp(0.2, profile.lx - 0.2)),
+            round2(mic[1].clamp(0.2, profile.ly - 0.2)),
+            round2(mic[2].clamp(0.2, profile.lz - 0.2)),
+        ];
+    }
+
+    *state.active_room.write().await = profile.clone();
+    Json(profile)
+}
+
+// ---------------------------------------------------------------------------
+// 0b. Synchronized Laptop Speaker Probe (`POST /api/live/probe/start|stop`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ProbeStartRequest {
+    #[serde(default = "default_probe_dur")]
+    pub duration_s: f32,
+    #[serde(default = "default_probe_rms")]
+    pub rms: f32,
+    pub output_device: Option<String>,
+}
+
+fn default_probe_dur() -> f32 {
+    6.5
+}
+
+fn default_probe_rms() -> f32 {
+    0.08
+}
+
+pub async fn api_live_probe_start(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<ProbeStartRequest>,
+) -> Result<Json<ProbeStatus>, (StatusCode, String)> {
+    let dur = req.duration_s.clamp(2.0, 12.0);
+    let rms = req.rms.clamp(0.02, 0.16);
+
+    if matches!(state.backend, AudioBackendMode::Virtual) {
+        return Ok(Json(ProbeStatus {
+            playing: false,
+            output_device: None,
+            sample_rate: 48_000,
+            duration_s: dur,
+            message: "Virtual mode — simulated probe active.".to_string(),
+        }));
+    }
+
+    // Pause live EQ before measuring so we capture the raw room without double-EQ.
+    let mut paused_filter = false;
+    if pipewire_correction_status().live_active {
+        let _ = tokio::task::spawn_blocking(bypass_pipewire_correction).await;
+        paused_filter = true;
+    }
+
+    let player = state.probe_player.clone();
+    let out_dev = req.output_device.clone();
+    let mut status = tokio::task::spawn_blocking(move || {
+        let fs = 48_000_u32;
+        let noise = generate_soft_pink_noise(fs, dur, rms);
+        player.start(noise, fs, out_dev.as_deref())
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e.to_string()))?;
+
+    if paused_filter {
+        status.message = format!(
+            "Paused live filter so we measure your raw room. {}",
+            status.message
+        );
+    }
+
+    Ok(Json(status))
+}
+
+pub async fn api_live_probe_stop(State(state): State<Arc<AppState>>) -> Json<ProbeStatus> {
+    let player = state.probe_player.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        player.stop();
+    })
+    .await;
+    Json(ProbeStatus {
+        playing: false,
+        output_device: None,
+        sample_rate: 48_000,
+        duration_s: 0.0,
+        message: "Probe sound stopped.".to_string(),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -200,6 +513,15 @@ pub struct CaptureSweepResponse {
     pub bark_quarantined_frames: usize,
     pub biquads: Vec<BiquadBand>,
     pub preamp_db: f64,
+    pub sound_score: SoundScoreCard,
+    pub sound_score_after: SoundScoreCard,
+    pub analog_knobs_summary: String,
+    pub freqs_hz: Vec<f64>,
+    pub mag_db: Vec<f64>,
+    pub target_db: Vec<f64>,
+    pub corrected_db: Vec<f64>,
+    pub action_plan: ActionPlan,
+    pub scan: VirtualScanResponse,
 }
 
 pub async fn api_live_capture_sweep(
@@ -215,6 +537,9 @@ pub async fn api_live_capture_sweep(
         })
         .to_lowercase();
 
+    let taste = *state.active_taste.read().await;
+    let room = state.active_room.read().await.clone();
+
     if mode == "virtual" {
         let vreq = VirtualScanRequest {
             inject_bark: req.inject_bark,
@@ -226,6 +551,17 @@ pub async fn api_live_capture_sweep(
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
             .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
+        let action_plan = scan.action_plan.clone().unwrap_or_else(|| {
+            build_action_plan(
+                &room,
+                &scan.magic.sound_score,
+                &scan.magic.sound_score_after,
+                &scan.magic.analog_knobs,
+                &corr,
+                -22.0,
+                -6.0,
+            )
+        });
         let resp = CaptureSweepResponse {
             mode_used: "virtual".to_string(),
             sample_rate: corr.sample_rate,
@@ -239,19 +575,34 @@ pub async fn api_live_capture_sweep(
             bark_quarantined_frames: scan.bark_quarantined_frames,
             biquads: scan.biquads.clone(),
             preamp_db: scan.preamp_db,
+            sound_score: scan.magic.sound_score.clone(),
+            sound_score_after: scan.magic.sound_score_after.clone(),
+            analog_knobs_summary: scan.magic.analog_knobs.summary.clone(),
+            freqs_hz: scan.freqs_hz.clone(),
+            mag_db: scan.mag_db.clone(),
+            target_db: scan.target_db.clone(),
+            corrected_db: scan.corrected_db.clone(),
+            action_plan,
+            scan: scan.clone(),
         };
         *state.last_scan.write().await = Some(scan);
         *state.last_correction.write().await = Some(corr);
         return Ok(Json(resp));
     }
 
+    // Pause live EQ before measuring the raw room.
+    if pipewire_correction_status().live_active {
+        let _ = tokio::task::spawn_blocking(bypass_pipewire_correction).await;
+    }
+
     // Live hardware cpal duplex capture
     let in_dev = req.input_device.clone();
     let out_dev = req.output_device.clone();
-    let (resp, corr) = tokio::task::spawn_blocking(move || {
+    let (resp, scan, corr) = tokio::task::spawn_blocking(move || {
         let fs = 48_000_u32;
         let (ess, ess_meta) = generate_novak_ess(fs, 30.0, 18_000.0, 2.0, 0.25);
-        let (tx_f64, tx_meta) = frame_with_timing_chirps(&ess, fs, 0.2, 0.5);
+        let (mut tx_f64, tx_meta) = frame_with_timing_chirps(&ess, fs, 0.2, 0.5);
+        tx_f64.resize(tx_f64.len() + (0.15 * fs as f64) as usize, 0.0);
         let tx_f32: Vec<f32> = tx_f64.iter().map(|&v| v as f32).collect();
 
         let cap = run_cpal_duplex_capture(&tx_f32, fs, in_dev.as_deref(), out_dev.as_deref())
@@ -260,7 +611,12 @@ pub async fn api_live_capture_sweep(
         if cap.howling_tripped {
             return Err("Safety stop: feedback howling detected and muted automatically (< 30 ms).".to_string());
         }
+        let min_len = tx_f64.len().saturating_sub((0.08 * fs as f64) as usize);
+        if cap.samples.len() < min_len {
+            return Err("Audio capture ended slightly early — wait a moment and try the sweep again.".to_string());
+        }
 
+        let (rms_dbfs, peak_dbfs) = compute_level_dbfs(&cap.samples);
         let (aligned, drift_info) = estimate_and_correct_drift(&cap.samples, &tx_meta, cap.sample_rate);
         let start = tx_meta.ess_start.min(aligned.len());
         let end = (start + tx_meta.ess_len + (0.3 * cap.sample_rate as f64) as usize).min(aligned.len());
@@ -289,7 +645,7 @@ pub async fn api_live_capture_sweep(
             m.get(m.len() / 2).copied().unwrap_or(0.0)
         };
         let mag_db: Vec<f64> = raw_db.iter().map(|v| (v - median).clamp(-24.0, 18.0)).collect();
-        let target = TasteParams::HARMAN_PRIOR.evaluate_curve_db(&freqs);
+        let target = taste.evaluate_curve_db(&freqs);
         let (_off, anchored, _pa) = anchor_target_curve(&freqs, &mag_db, &target, None, 4.0, 1.0)
             .map_err(|e| e.to_string())?;
 
@@ -301,6 +657,8 @@ pub async fn api_live_capture_sweep(
 
         let before = compute_sound_score(&freqs, &mag_db, &anchored).map_err(|e| e.to_string())?;
         let after = compute_sound_score(&freqs, &corrected_db, &anchored).map_err(|e| e.to_string())?;
+        let knobs = solve_analog_knobs(&freqs, &mag_db, &anchored).map_err(|e| e.to_string())?;
+        let action_plan = build_action_plan(&room, &before, &after, &knobs, &corr, rms_dbfs, peak_dbfs);
 
         let message = if cap.clipped {
             "Captured, but volume was a bit loud — turn down slightly and try again for best results.".to_string()
@@ -308,28 +666,56 @@ pub async fn api_live_capture_sweep(
             format!("Live capture complete on '{}' -> '{}'.", cap.output_device, cap.input_device)
         };
 
-        Ok::<(CaptureSweepResponse, CanonicalCorrection), String>((
-            CaptureSweepResponse {
-                mode_used: "live".to_string(),
-                sample_rate: cap.sample_rate,
-                peak: cap.peak,
-                clipped: cap.clipped,
-                howling_tripped: cap.howling_tripped,
-                message,
-                score_before: before.score,
-                score_after: after.score,
-                drift_ppm: drift_info.drift_ppm,
-                bark_quarantined_frames: 0,
-                biquads: corr.channels[0].biquads.clone(),
-                preamp_db: corr.preamp_db,
-            },
-            corr,
-        ))
+        let crop_start = peak_idx.saturating_sub((0.015 * cap.sample_rate as f64) as usize);
+        let crop_end = (peak_idx + (0.35 * cap.sample_rate as f64) as usize).min(ir.len());
+        let scan = build_scan_from_curve(
+            &room,
+            &freqs,
+            &mag_db,
+            &anchored,
+            &corrected_db,
+            &corr,
+            &before,
+            &after,
+            knobs.summary.clone(),
+            drift_info.drift_ppm,
+            96,
+            0,
+            action_plan.clone(),
+            Some((&ir[crop_start..crop_end], cap.sample_rate)),
+        );
+
+        let resp = CaptureSweepResponse {
+            mode_used: "live".to_string(),
+            sample_rate: cap.sample_rate,
+            peak: cap.peak,
+            clipped: cap.clipped,
+            howling_tripped: cap.howling_tripped,
+            message,
+            score_before: before.score,
+            score_after: after.score,
+            drift_ppm: drift_info.drift_ppm,
+            bark_quarantined_frames: 0,
+            biquads: corr.channels[0].biquads.clone(),
+            preamp_db: corr.preamp_db,
+            sound_score: before,
+            sound_score_after: after,
+            analog_knobs_summary: knobs.summary,
+            freqs_hz: freqs.iter().map(|&v| round2(v)).collect(),
+            mag_db: mag_db.iter().map(|&v| round2(v)).collect(),
+            target_db: anchored.iter().map(|&v| round2(v)).collect(),
+            corrected_db: corrected_db.iter().map(|&v| round2(v)).collect(),
+            action_plan,
+            scan: scan.clone(),
+        };
+
+        Ok::<(CaptureSweepResponse, VirtualScanResponse, CanonicalCorrection), String>((resp, scan, corr))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
 
+    *state.last_scan.write().await = Some(scan);
     *state.last_correction.write().await = Some(corr);
     Ok(Json(resp))
 }
@@ -370,6 +756,8 @@ pub struct AnalyzePcmResponse {
     pub biquads: Vec<BiquadBand>,
     pub preamp_db: f64,
     pub jargon_clean: bool,
+    pub action_plan: ActionPlan,
+    pub scan: VirtualScanResponse,
 }
 
 pub async fn api_live_analyze_pcm(
@@ -383,18 +771,27 @@ pub async fn api_live_analyze_pcm(
         ));
     }
 
-    let (resp, corr) = tokio::task::spawn_blocking(move || analyze_pcm_inner(&req))
+    let taste = *state.active_taste.read().await;
+    let room = state.active_room.read().await.clone();
+
+    let (resp, scan, corr) = tokio::task::spawn_blocking(move || analyze_pcm_inner(&req, &taste, &room))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
+    *state.last_scan.write().await = Some(scan);
     *state.last_correction.write().await = Some(corr);
     Ok(Json(resp))
 }
 
-fn analyze_pcm_inner(req: &AnalyzePcmRequest) -> Result<(AnalyzePcmResponse, CanonicalCorrection), String> {
+fn analyze_pcm_inner(
+    req: &AnalyzePcmRequest,
+    taste: &TasteParams,
+    room: &RoomProfile,
+) -> Result<(AnalyzePcmResponse, VirtualScanResponse, CanonicalCorrection), String> {
     let fs = req.sample_rate.clamp(8_000, 192_000);
     let mic: Vec<f64> = req.pcm_mic.iter().map(|&v| v as f64).collect();
+    let (rms_dbfs, peak_dbfs) = compute_level_dbfs(&mic);
     let ref_opt: Option<Vec<f64>> = req
         .pcm_ref
         .as_ref()
@@ -469,7 +866,7 @@ fn analyze_pcm_inner(req: &AnalyzePcmRequest) -> Result<(AnalyzePcmResponse, Can
     };
     let mag_norm: Vec<f64> = mag_db.iter().map(|&v| (v - offset).clamp(-24.0, 18.0)).collect();
 
-    let raw_target = TasteParams::HARMAN_PRIOR.evaluate_curve_db(&freqs_hz);
+    let raw_target = taste.evaluate_curve_db(&freqs_hz);
     let (_off, anchored, _pa) = anchor_target_curve(&freqs_hz, &mag_norm, &raw_target, None, 4.0, 1.0)
         .map_err(|e| e.to_string())?;
     let corr = PerceptualDrcSolver::default()
@@ -481,10 +878,36 @@ fn analyze_pcm_inner(req: &AnalyzePcmRequest) -> Result<(AnalyzePcmResponse, Can
     let score_before = compute_sound_score(&freqs_hz, &mag_norm, &anchored).map_err(|e| e.to_string())?;
     let score_after = compute_sound_score(&freqs_hz, &corrected_db, &anchored).map_err(|e| e.to_string())?;
     let knobs = solve_analog_knobs(&freqs_hz, &mag_norm, &anchored).map_err(|e| e.to_string())?;
+    let action_plan = build_action_plan(room, &score_before, &score_after, &knobs, &corr, rms_dbfs, peak_dbfs);
+
+    if action_plan.signal_quality != "good" {
+        warnings.insert(0, action_plan.quality_hint.clone());
+    }
 
     let jargon_clean = find_banned_jargon(&score_before.quick_win.title).is_empty()
         && find_banned_jargon(&score_before.quick_win.action).is_empty()
-        && find_banned_jargon(&knobs.summary).is_empty();
+        && find_banned_jargon(&knobs.summary).is_empty()
+        && action_plan
+            .actions
+            .iter()
+            .all(|a| find_banned_jargon(&a.title).is_empty() && find_banned_jargon(&a.detail).is_empty());
+
+    let scan = build_scan_from_curve(
+        room,
+        &freqs_hz,
+        &mag_norm,
+        &anchored,
+        &corrected_db,
+        &corr,
+        &score_before,
+        &score_after,
+        knobs.summary.clone(),
+        0.0,
+        frames_kept,
+        frames_quarantined,
+        action_plan.clone(),
+        None,
+    );
 
     Ok((
         AnalyzePcmResponse {
@@ -503,8 +926,58 @@ fn analyze_pcm_inner(req: &AnalyzePcmRequest) -> Result<(AnalyzePcmResponse, Can
             biquads: corr.channels[0].biquads.clone(),
             preamp_db: corr.preamp_db,
             jargon_clean,
+            action_plan,
+            scan,
         },
+        scan_clone_helper(
+            room,
+            &freqs_hz,
+            &mag_norm,
+            &anchored,
+            &corrected_db,
+            &corr,
+            frames_kept,
+            frames_quarantined,
+            rms_dbfs,
+            peak_dbfs,
+            &taste,
+        )?,
         corr,
+    ))
+}
+
+fn scan_clone_helper(
+    room: &RoomProfile,
+    freqs_hz: &[f64],
+    mag_norm: &[f64],
+    anchored: &[f64],
+    corrected_db: &[f64],
+    corr: &CanonicalCorrection,
+    frames_kept: usize,
+    frames_quarantined: usize,
+    rms_dbfs: f64,
+    peak_dbfs: f64,
+    _taste: &TasteParams,
+) -> Result<VirtualScanResponse, String> {
+    let score_before = compute_sound_score(freqs_hz, mag_norm, anchored).map_err(|e| e.to_string())?;
+    let score_after = compute_sound_score(freqs_hz, corrected_db, anchored).map_err(|e| e.to_string())?;
+    let knobs = solve_analog_knobs(freqs_hz, mag_norm, anchored).map_err(|e| e.to_string())?;
+    let action_plan = build_action_plan(room, &score_before, &score_after, &knobs, corr, rms_dbfs, peak_dbfs);
+    Ok(build_scan_from_curve(
+        room,
+        freqs_hz,
+        mag_norm,
+        anchored,
+        corrected_db,
+        corr,
+        &score_before,
+        &score_after,
+        knobs.summary,
+        0.0,
+        frames_kept,
+        frames_quarantined,
+        action_plan,
+        None,
     ))
 }
 
@@ -571,6 +1044,7 @@ pub struct MusicTuneResponse {
     pub mag_db: Vec<f64>,
     pub coherence: Vec<f64>,
     pub status_text: String,
+    pub profile_updated: bool,
 }
 
 pub async fn api_live_music_tune(
@@ -586,8 +1060,9 @@ pub async fn api_live_music_tune(
         })
         .to_lowercase();
     let dur = req.duration_s.clamp(1.5, 8.0);
+    let taste = *state.active_taste.read().await;
 
-    let resp = tokio::task::spawn_blocking(move || {
+    let (resp, maybe_corr) = tokio::task::spawn_blocking(move || {
         let fs = 48_000_u32;
         let (ref_sig, mic_sig) = if mode == "live" {
             capture_pipewire_monitor_pair(dur, fs).map_err(|e| e.to_string())?
@@ -614,16 +1089,21 @@ pub async fn api_live_music_tune(
         let mut treb_tot = 0usize;
         let mut valid_cnt = 0usize;
         let mut coh_sum = 0.0_f64;
+        let mut valid_pairs: Vec<(f64, f64)> = Vec::new();
 
-        for ((&f, &c), &ok) in ltf
+        for (((&f, &m), &c), &ok) in ltf
             .freqs
             .iter()
+            .zip(ltf.mag_db.iter())
             .zip(ltf.coherence.iter())
             .zip(ltf.valid.iter())
         {
             coh_sum += c;
             if ok {
                 valid_cnt += 1;
+                if (35.0..=16_000.0).contains(&f) && m.is_finite() {
+                    valid_pairs.push((f, m));
+                }
             }
             if f < 250.0 {
                 bass_tot += 1;
@@ -657,30 +1137,63 @@ pub async fn api_live_music_tune(
             coh_sum / ltf.coherence.len() as f64
         };
 
+        // If enough clean transfer-function bins locked, refresh the session DRC profile.
+        let maybe_corr = if valid_pct >= 15.0 && valid_pairs.len() >= 8 {
+            let f_valid: Vec<f64> = valid_pairs.iter().map(|p| p.0).collect();
+            let m_valid: Vec<f64> = valid_pairs.iter().map(|p| p.1).collect();
+            let grid = log_freqs(64, 40.0, 14_000.0);
+            let mag = interp_mag(&f_valid, &m_valid, &grid);
+            let mut mid: Vec<f64> = grid
+                .iter()
+                .zip(mag.iter())
+                .filter(|(&f, _)| (400.0..=2000.0).contains(&f))
+                .map(|(_, &v)| v)
+                .collect();
+            mid.sort_by(|a, b| a.total_cmp(b));
+            let off = mid.get(mid.len() / 2).copied().unwrap_or(0.0);
+            let mag_norm: Vec<f64> = mag.iter().map(|&v| (v - off).clamp(-18.0, 18.0)).collect();
+            let target = taste.evaluate_curve_db(&grid);
+            PerceptualDrcSolver::default()
+                .solve(&grid, &mag_norm, &target, fs, 10)
+                .ok()
+        } else {
+            None
+        };
+        let profile_updated = maybe_corr.is_some();
+
         let status_text = format!(
-            "Listened to music · Bass {} · Vocals {} · Sparkle {}",
+            "Listened to music · Bass {} · Vocals {} · Sparkle {}{}",
             if bass_locked { "locked" } else { "listening" },
             if vocals_locked { "locked" } else { "listening" },
-            if treble_locked { "locked" } else { "listening" }
+            if treble_locked { "locked" } else { "listening" },
+            if profile_updated { " · Profile updated!" } else { "" }
         );
 
-        Ok::<MusicTuneResponse, String>(MusicTuneResponse {
-            mode_used: mode,
-            delay_samples: ltf.delay_samples as i64,
-            bass_locked,
-            vocals_locked,
-            treble_locked,
-            valid_pct: (valid_pct * 10.0).round() / 10.0,
-            mean_coherence: (mean_coh * 1000.0).round() / 1000.0,
-            freqs_hz: ltf.freqs.iter().map(|v| (v * 10.0).round() / 10.0).collect(),
-            mag_db: ltf.mag_db.iter().map(|v| if v.is_finite() { (v * 100.0).round() / 100.0 } else { 0.0 }).collect(),
-            coherence: ltf.coherence.iter().map(|v| if v.is_finite() { (v * 1000.0).round() / 1000.0 } else { 0.0 }).collect(),
-            status_text,
-        })
+        Ok::<(MusicTuneResponse, Option<CanonicalCorrection>), String>((
+            MusicTuneResponse {
+                mode_used: mode,
+                delay_samples: ltf.delay_samples as i64,
+                bass_locked,
+                vocals_locked,
+                treble_locked,
+                valid_pct: (valid_pct * 10.0).round() / 10.0,
+                mean_coherence: (mean_coh * 1000.0).round() / 1000.0,
+                freqs_hz: ltf.freqs.iter().map(|v| (v * 10.0).round() / 10.0).collect(),
+                mag_db: ltf.mag_db.iter().map(|v| if v.is_finite() { (v * 100.0).round() / 100.0 } else { 0.0 }).collect(),
+                coherence: ltf.coherence.iter().map(|v| if v.is_finite() { (v * 1000.0).round() / 1000.0 } else { 0.0 }).collect(),
+                status_text,
+                profile_updated,
+            },
+            maybe_corr,
+        ))
     })
     .await
     .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
     .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
+
+    if let Some(corr) = maybe_corr {
+        *state.last_correction.write().await = Some(corr);
+    }
 
     Ok(Json(resp))
 }

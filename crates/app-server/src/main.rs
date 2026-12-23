@@ -24,12 +24,14 @@ mod live_api;
 
 use dsp_api::{
     compute_drc_pareto, compute_modal_heatmap, compute_placement_step, compute_preference_next,
-    compute_treatment_plan, export_config, run_virtual_scan, DrcParetoRequest, ExportRequest,
-    ModalHeatmapRequest, PlacementStepRequest, PreferenceNextRequest, TreatmentPlanRequest,
-    VirtualScanRequest, VirtualScanResponse,
+    compute_treatment_plan, export_config, re_solve_scan_for_taste, run_virtual_scan,
+    DrcParetoRequest, ExportRequest, ModalHeatmapRequest, PlacementStepRequest,
+    PreferenceNextRequest, RoomProfile, TreatmentPlanRequest, VirtualScanRequest,
+    VirtualScanResponse,
 };
+use openschroeder_core::preference::TasteParams;
 use openschroeder_core::types::CanonicalCorrection;
-use openschroeder_io::{list_audio_devices, AudioDeviceInfo};
+use openschroeder_io::{list_audio_devices, AudioDeviceInfo, LiveProbePlayer};
 use openschroeder_virtual_rig::{AcousticPlant, PlantConfig};
 
 #[derive(Debug, Clone, Copy, ValueEnum, Serialize, Deserialize)]
@@ -66,6 +68,9 @@ pub struct AppState {
     pub backend: AudioBackendMode,
     pub last_scan: RwLock<Option<VirtualScanResponse>>,
     pub last_correction: RwLock<Option<CanonicalCorrection>>,
+    pub active_taste: RwLock<TasteParams>,
+    pub active_room: RwLock<RoomProfile>,
+    pub probe_player: LiveProbePlayer,
 }
 
 impl AppState {
@@ -74,6 +79,9 @@ impl AppState {
             backend,
             last_scan: RwLock::new(None),
             last_correction: RwLock::new(None),
+            active_taste: RwLock::new(TasteParams::HARMAN_PRIOR),
+            active_room: RwLock::new(RoomProfile::default()),
+            probe_player: LiveProbePlayer::new(),
         }
     }
 }
@@ -155,12 +163,28 @@ async fn api_drc_pareto(
 }
 
 async fn api_preference_next(
+    State(state): State<Arc<AppState>>,
     Json(req): Json<PreferenceNextRequest>,
 ) -> Result<Json<dsp_api::PreferenceNextResponse>, (StatusCode, String)> {
-    let resp = tokio::task::spawn_blocking(move || compute_preference_next(&req))
-        .await
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let existing_scan = state.last_scan.read().await.clone();
+    let room = state.active_room.read().await.clone();
+    let (mut resp, updated_pair) = tokio::task::spawn_blocking(move || {
+        let pref = compute_preference_next(&req)?;
+        let re_solved = existing_scan
+            .as_ref()
+            .and_then(|scan| re_solve_scan_for_taste(scan, &pref.estimate, &room, 48_000).ok());
+        Ok::<(dsp_api::PreferenceNextResponse, Option<(VirtualScanResponse, CanonicalCorrection)>), String>((pref, re_solved))
+    })
+    .await
+    .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
+    .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+
+    *state.active_taste.write().await = resp.estimate;
+    if let Some((scan, corr)) = updated_pair {
+        resp.updated_scan = Some(scan.clone());
+        *state.last_scan.write().await = Some(scan);
+        *state.last_correction.write().await = Some(corr);
+    }
     Ok(Json(resp))
 }
 
@@ -323,7 +347,10 @@ pub fn build_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/api/preference/next", post(api_preference_next))
         .route("/api/treatment/plan", post(api_treatment_plan))
         .route("/api/export", post(api_export))
+        .route("/api/room", get(live_api::api_get_room).post(live_api::api_set_room))
         .route("/api/audio/stem/:name", get(live_api::api_audio_stem))
+        .route("/api/live/probe/start", post(live_api::api_live_probe_start))
+        .route("/api/live/probe/stop", post(live_api::api_live_probe_stop))
         .route("/api/live/capture-sweep", post(live_api::api_live_capture_sweep))
         .route(
             "/api/live/analyze-pcm",
@@ -704,5 +731,122 @@ mod tests {
             response.contains("\"jargon_clean\":true"),
             "expected jargon_clean:true in response"
         );
+        assert!(
+            response.contains("\"action_plan\""),
+            "expected action_plan in analyze-pcm response"
+        );
+        assert!(
+            state_check_hint(&response),
+            "expected 3 actions in action_plan"
+        );
+    }
+
+    fn state_check_hint(resp: &str) -> bool {
+        resp.contains("\"show_3d\"") && resp.contains("\"apply_pipewire\"")
+    }
+
+    #[tokio::test]
+    async fn room_profile_probe_action_plan_and_taste_recompute_work() {
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+
+        // 1. Default room & presets & custom dims
+        let default_room = live_api::api_get_room(State(state.clone())).await.0;
+        assert_eq!(default_room.preset_name, "living");
+        let desk = live_api::api_set_room(
+            State(state.clone()),
+            Json(live_api::SetRoomRequest {
+                preset_name: Some("desk".to_string()),
+                lx: None,
+                ly: None,
+                lz: None,
+                speaker: None,
+                mic: None,
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(desk.preset_name, "desk");
+        assert!((desk.lx - 3.2).abs() < 0.01);
+
+        let custom = live_api::api_set_room(
+            State(state.clone()),
+            Json(live_api::SetRoomRequest {
+                preset_name: Some("custom".to_string()),
+                lx: Some(5.4),
+                ly: Some(6.8),
+                lz: Some(2.9),
+                speaker: None,
+                mic: None,
+            }),
+        )
+        .await
+        .0;
+        assert!((custom.lx - 5.4).abs() < 0.01);
+
+        // 2. Virtual probe start/stop
+        let probe = live_api::api_live_probe_start(
+            State(state.clone()),
+            Json(live_api::ProbeStartRequest::default()),
+        )
+        .await
+        .expect("virtual probe start should succeed")
+        .0;
+        assert!(!probe.playing);
+        let stopped = live_api::api_live_probe_stop(State(state.clone())).await.0;
+        assert!(!stopped.playing);
+
+        // 3. Analyze PCM populates last_scan, last_correction, and jargon-free action_plan
+        let pcm_mic: Vec<f32> = (0..16384)
+            .map(|i| {
+                let t = i as f32 / 48_000.0;
+                0.08 * (2.0 * std::f32::consts::PI * 95.0 * t).sin()
+                    + 0.05 * (2.0 * std::f32::consts::PI * 620.0 * t).sin()
+                    + 0.03 * (2.0 * std::f32::consts::PI * 2400.0 * t).sin()
+            })
+            .collect();
+        let pcm_resp = live_api::api_live_analyze_pcm(
+            State(state.clone()),
+            Json(live_api::AnalyzePcmRequest {
+                sample_rate: 48_000,
+                mode: "mmm".to_string(),
+                pcm_mic,
+                pcm_ref: None,
+                voice_dsp_disabled: true,
+            }),
+        )
+        .await
+        .expect("analyze_pcm should succeed")
+        .0;
+        assert_eq!(pcm_resp.action_plan.actions.len(), 3);
+        assert!(pcm_resp.jargon_clean);
+        assert!(state.last_scan.read().await.is_some());
+        assert!(state.last_correction.read().await.is_some());
+
+        // 4. Preference choice persists taste and recomputes updated_scan
+        let first_pref = api_preference_next(
+            State(state.clone()),
+            Json(PreferenceNextRequest::default()),
+        )
+        .await
+        .expect("first preference should succeed")
+        .0;
+        assert!(first_pref.updated_scan.is_some());
+        let second_pref = api_preference_next(
+            State(state.clone()),
+            Json(PreferenceNextRequest {
+                choices: vec![dsp_api::PreferenceChoice {
+                    a: first_pref.pair.a,
+                    b: first_pref.pair.b,
+                    outcome: "a".to_string(),
+                }],
+            }),
+        )
+        .await
+        .expect("second preference should succeed")
+        .0;
+        assert_eq!(second_pref.n_choices, 1);
+        assert!(second_pref.updated_scan.is_some());
+        let stored_taste = *state.active_taste.read().await;
+        assert!((stored_taste.bass_db - second_pref.estimate.bass_db).abs() < 1e-6);
     }
 }

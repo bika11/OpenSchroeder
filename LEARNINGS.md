@@ -80,3 +80,13 @@ Ephemeral inbox capturing **mistakes, friction, measurement surprises, and repea
 - **root_cause:** Axum applies a default `2 MiB` `DefaultBodyLimit` on JSON extractors, while the original unit test only sent 16,384 samples directly to the handler (bypassing the router layer).
 - **proposed_fix:** Add `.layer(DefaultBodyLimit::max(24 * 1024 * 1024))` on `/api/live/analyze-pcm`, split mic vs upload `try/catch` in `web/app.js`, and guard with a real 192,000-sample HTTP router regression test.
 - **status:** promoted:crates/app-server/src/main.rs
+
+### L-20261223-06 — `estimate_and_correct_drift` panicked when `pre_max` left less room than `margin`
+- **date:** 2026-12-23
+- **category:** dsp-math
+- **severity:** high
+- **occurrences:** 2
+- **external_signal:** Live `POST /api/live/capture-sweep` panicked at `drift.rs:279` (`post-chirp search window is empty`) when run right after `probe_stop` on laptop hardware.
+- **root_cause:** `pre_max` subtracted `0.99 * delta_n_tx`, which allowed `n1_int` to land closer to the end than `delta_n_tx - margin`, making `p_hi <= p_lo`.
+- **proposed_fix:** Compute `margin` first, set `min_post_room = delta_n_tx.saturating_sub(margin).saturating_add(1)`, clamp `pre_max`, return an unaligned `DriftInfo` gracefully if `p_hi <= p_lo`, and guard with `test_drift_does_not_panic_on_late_peak_or_short_tail`.
+- **status:** promoted:crates/dsp-core/src/measurement/drift.rs

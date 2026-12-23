@@ -152,6 +152,293 @@ pub struct RoomSummary {
     pub mic: [f64; 3],
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RoomProfile {
+    pub lx: f64,
+    pub ly: f64,
+    pub lz: f64,
+    pub speaker: [f64; 3],
+    pub mic: [f64; 3],
+    pub preset_name: String,
+}
+
+impl Default for RoomProfile {
+    fn default() -> Self {
+        Self::from_preset("living")
+    }
+}
+
+impl RoomProfile {
+    pub fn from_preset(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "desk" | "nearfield" => Self::from_dims(3.2, 3.8, 2.5, "desk"),
+            "bedroom" | "small" => Self::from_dims(3.8, 4.6, 2.6, "bedroom"),
+            "large" | "open" => Self::from_dims(6.2, 7.5, 3.0, "large"),
+            _ => Self::from_dims(4.8, 6.0, 2.7, "living"),
+        }
+    }
+
+    pub fn from_dims(lx: f64, ly: f64, lz: f64, preset_name: &str) -> Self {
+        let lx = lx.clamp(2.2, 15.0);
+        let ly = ly.clamp(2.2, 18.0);
+        let lz = lz.clamp(2.0, 6.0);
+        let ear_z = 1.05_f64.min(lz - 0.3);
+        let spk = [
+            round2((lx * 0.24).clamp(0.45, lx - 0.45)),
+            round2((ly * 0.19).clamp(0.45, ly - 0.45)),
+            round2(ear_z),
+        ];
+        let mic = [
+            round2((lx * 0.67).clamp(0.5, lx - 0.5)),
+            round2((ly * 0.34).clamp(0.5, ly - 0.5)),
+            round2(ear_z),
+        ];
+        Self {
+            lx: round2(lx),
+            ly: round2(ly),
+            lz: round2(lz),
+            speaker: spk,
+            mic,
+            preset_name: preset_name.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionItem {
+    pub id: String,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub impact_label: String,
+    pub cta_label: String,
+    pub cta_action: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionPlan {
+    pub signal_quality: String,
+    pub rms_dbfs: f64,
+    pub peak_dbfs: f64,
+    pub quality_hint: String,
+    pub ghost_move: Option<[f64; 2]>,
+    pub actions: Vec<ActionItem>,
+}
+
+pub fn build_action_plan(
+    room: &RoomProfile,
+    score_before: &SoundScoreCard,
+    score_after: &SoundScoreCard,
+    knobs: &AnalogKnobPlan,
+    corr: &CanonicalCorrection,
+    rms_dbfs: f64,
+    peak_dbfs: f64,
+) -> ActionPlan {
+    let (signal_quality, quality_hint) = if peak_dbfs > -0.5 {
+        (
+            "clipped".to_string(),
+            "Too loud — lower your speaker volume a notch and measure again for best accuracy."
+                .to_string(),
+        )
+    } else if rms_dbfs < -48.0 {
+        (
+            "quiet".to_string(),
+            "Too quiet — turn your speakers up slightly or move closer to your seat and try again."
+                .to_string(),
+        )
+    } else {
+        (
+            "good".to_string(),
+            "Great level! We captured a clear snapshot of your room.".to_string(),
+        )
+    };
+
+    // 1. Physical speaker move via residual GP placement optimizer.
+    let step_req = PlacementStepRequest {
+        history: vec![],
+        bounds: None,
+        lx: room.lx,
+        ly: room.ly,
+        lz: room.lz,
+        mic_x: room.mic[0],
+        mic_y: room.mic[1],
+        preset: "hybrid".to_string(),
+    };
+    let (move_title, move_detail, ghost_move) = match compute_placement_step(&step_req) {
+        Ok(step) => (
+            format!("{} (~{:.0} cm)", step.direction_label, step.distance_cm),
+            format!(
+                "Best free upgrade: slide your speaker to ({:.2} m, {:.2} m) to smooth deep room bass.",
+                step.next_x, step.next_y
+            ),
+            Some([step.next_x, step.next_y]),
+        ),
+        Err(_) => (
+            "Check speaker distance from the wall".to_string(),
+            "Try nudging your speakers 10–15 cm further from the front wall for tighter bass."
+                .to_string(),
+            None,
+        ),
+    };
+
+    // 2. Amp dials + nearest wall reflection tip.
+    let wall_dist = room.speaker[0]
+        .min(room.lx - room.speaker[0])
+        .min(room.speaker[1]);
+    let panel_detail = format!(
+        "{} Also consider a soft panel or curtain on the nearest wall (~{:.1} m away) to calm echoes.",
+        knobs.summary, wall_dist
+    );
+
+    // 3. Live room filter summary.
+    let band_count = corr
+        .channels
+        .first()
+        .map(|c| c.biquads.iter().filter(|b| b.enabled).count())
+        .unwrap_or(0);
+    let gain_pts = (score_after.score - score_before.score).max(0.0);
+    let filter_title = if gain_pts >= 0.5 {
+        format!("Apply Live Room Filter (+{:.0} pts)", gain_pts.round())
+    } else {
+        "Apply Live Room Filter".to_string()
+    };
+    let filter_detail = format!(
+        "Ready with {band_count} smooth tone adjustments (headroom {:.1} dB). Toggle on/off live while playing music.",
+        corr.preamp_db
+    );
+
+    let actions = vec![
+        ActionItem {
+            id: "move".to_string(),
+            kind: "physical".to_string(),
+            title: move_title,
+            detail: move_detail,
+            impact_label: "Free upgrade".to_string(),
+            cta_label: "View in 3D Room".to_string(),
+            cta_action: "show_3d".to_string(),
+        },
+        ActionItem {
+            id: "dials".to_string(),
+            kind: "room".to_string(),
+            title: "Dial & Echo Tip".to_string(),
+            detail: panel_detail,
+            impact_label: "No software needed".to_string(),
+            cta_label: "See Room Panels".to_string(),
+            cta_action: "open_treatment".to_string(),
+        },
+        ActionItem {
+            id: "filter".to_string(),
+            kind: "live_eq".to_string(),
+            title: filter_title,
+            detail: filter_detail,
+            impact_label: format!("{:.0} → {:.0} / 100", score_before.score.round(), score_after.score.round()),
+            cta_label: "🔊 Apply Live to Speakers".to_string(),
+            cta_action: "apply_pipewire".to_string(),
+        },
+    ];
+
+    ActionPlan {
+        signal_quality,
+        rms_dbfs: round2(rms_dbfs),
+        peak_dbfs: round2(peak_dbfs),
+        quality_hint,
+        ghost_move,
+        actions,
+    }
+}
+
+pub fn re_solve_scan_for_taste(
+    existing: &VirtualScanResponse,
+    taste: &TasteParams,
+    room: &RoomProfile,
+    sample_rate: u32,
+) -> Result<(VirtualScanResponse, CanonicalCorrection), String> {
+    let freqs = &existing.freqs_hz;
+    let mag_db = &existing.mag_db;
+    let raw_target = taste.evaluate_curve_db(freqs);
+    let (_offset, anchored_target, _pa) =
+        anchor_target_curve(freqs, mag_db, &raw_target, None, 4.0, 1.0)
+            .map_err(|e| format!("target anchor failed: {e}"))?;
+
+    let corr = PerceptualDrcSolver::default()
+        .solve(freqs, mag_db, &raw_target, sample_rate, 10)
+        .map_err(|e| format!("DRC solver failed: {e}"))?;
+
+    let ch0 = &corr.channels[0];
+    let mut eq_delta = vec![0.0; freqs.len()];
+    for band in &ch0.biquads {
+        if !band.enabled {
+            continue;
+        }
+        if let Ok(coeffs) =
+            rbj_biquad_coeffs(band.kind, band.freq_hz, band.gain_db, band.q, sample_rate as f64)
+        {
+            let m = biquad_mag_db(&coeffs, freqs, sample_rate as f64);
+            for (d, v) in eq_delta.iter_mut().zip(m.iter()) {
+                *d += *v;
+            }
+        }
+    }
+    let corrected_db: Vec<f64> = mag_db
+        .iter()
+        .zip(eq_delta.iter())
+        .map(|(&m, &d)| round2(m + d))
+        .collect();
+
+    let sound_score = compute_sound_score(freqs, mag_db, &anchored_target)
+        .map_err(|e| format!("sound score failed: {e}"))?;
+    let sound_score_after = compute_sound_score(freqs, &corrected_db, &anchored_target)
+        .map_err(|e| format!("sound score after failed: {e}"))?;
+    let analog_knobs = solve_analog_knobs(freqs, mag_db, &anchored_target)
+        .map_err(|e| format!("analog knobs failed: {e}"))?;
+
+    let mut jargon_hits = Vec::new();
+    for text in [
+        sound_score.quick_win.title.as_str(),
+        sound_score.quick_win.action.as_str(),
+        sound_score_after.quick_win.title.as_str(),
+        sound_score_after.quick_win.action.as_str(),
+        analog_knobs.summary.as_str(),
+    ] {
+        jargon_hits.extend(find_banned_jargon(text));
+    }
+    jargon_hits.sort_unstable();
+    jargon_hits.dedup();
+    let jargon_clean = jargon_hits.is_empty();
+
+    let (rms_dbfs, peak_dbfs) = existing
+        .action_plan
+        .as_ref()
+        .map(|p| (p.rms_dbfs, p.peak_dbfs))
+        .unwrap_or((-22.0, -6.0));
+    let action_plan = build_action_plan(
+        room,
+        &sound_score,
+        &sound_score_after,
+        &analog_knobs,
+        &corr,
+        rms_dbfs,
+        peak_dbfs,
+    );
+
+    let mut updated = existing.clone();
+    updated.target_db = anchored_target.into_iter().map(round2).collect();
+    updated.corrected_db = corrected_db;
+    updated.magic = MagicModeSummary {
+        sound_score,
+        sound_score_after,
+        analog_knobs,
+        jargon_clean,
+        jargon_hits,
+    };
+    updated.biquads = ch0.biquads.clone();
+    updated.preamp_db = round2(corr.preamp_db);
+    updated.headroom_loss_db = round2(corr.estimated_headroom_loss_db);
+    updated.action_plan = Some(action_plan);
+
+    Ok((updated, corr))
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VirtualScanResponse {
     pub magic: MagicModeSummary,
@@ -174,6 +461,8 @@ pub struct VirtualScanResponse {
     pub preamp_db: f64,
     pub headroom_loss_db: f64,
     pub room: RoomSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_plan: Option<ActionPlan>,
 }
 
 pub fn run_virtual_scan(
@@ -414,6 +703,16 @@ pub fn run_virtual_scan(
     jargon_hits.dedup();
     let jargon_clean = jargon_hits.is_empty();
 
+    let action_plan = build_action_plan(
+        &RoomProfile::from_dims(room.lx, room.ly, room.lz, "living"),
+        &sound_score,
+        &sound_score_after,
+        &analog_knobs,
+        &correction,
+        -22.0,
+        -6.0,
+    );
+
     let resp = VirtualScanResponse {
         magic: MagicModeSummary {
             sound_score,
@@ -449,6 +748,7 @@ pub fn run_virtual_scan(
             speaker: [spk.x, spk.y, spk.z],
             mic: [mic.x, mic.y, mic.z],
         },
+        action_plan: Some(action_plan),
     };
 
     Ok((resp, correction))
@@ -937,6 +1237,8 @@ pub struct PreferenceNextResponse {
     pub a_curve_db: Vec<f64>,
     pub b_curve_db: Vec<f64>,
     pub n_choices: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_scan: Option<VirtualScanResponse>,
 }
 
 fn describe_flavor(est: &TasteParams) -> (String, String) {
@@ -999,6 +1301,7 @@ pub fn compute_preference_next(req: &PreferenceNextRequest) -> Result<Preference
         a_curve_db,
         b_curve_db,
         n_choices: req.choices.len(),
+        updated_scan: None,
     })
 }
 

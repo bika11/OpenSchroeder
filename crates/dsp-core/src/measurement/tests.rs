@@ -751,3 +751,22 @@ fn test_dma_virtual_fig8_lf80() {
         assert!((*val - 0.20).abs() < 0.03, "J_LF[{fc}]={val:.4}");
     }
 }
+
+#[test]
+fn test_drift_does_not_panic_on_late_peak_or_short_tail() {
+    let fs = 48_000_u32;
+    let (ess, _meta) = generate_novak_ess(fs, 30.0, 18_000.0, 2.0, 0.25);
+    let (mut y, tx_meta) = frame_with_timing_chirps(&ess, fs, 0.2, 0.5);
+    // Place a loud bogus chirp-like burst near corr.len() - 0.99 * delta_n_tx, where the old
+    // `pre_max` formula allowed `n1_int` to land too close to the end for the post-chirp window.
+    let corr_len = y.len().saturating_sub(tx_meta.chirp.len()).saturating_add(1);
+    let late_pos = corr_len.saturating_sub((tx_meta.delta_n_tx as f64 * 0.995) as usize);
+    for (i, &c) in tx_meta.chirp.iter().enumerate() {
+        if let Some(dst) = y.get_mut(late_pos + i) {
+            *dst += 50.0 * c;
+        }
+    }
+    let (aligned, info) = estimate_and_correct_drift(&y, &tx_meta, fs);
+    assert!(!aligned.is_empty());
+    assert!(info.drift_ppm.is_finite());
+}

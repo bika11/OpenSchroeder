@@ -706,3 +706,335 @@ pub fn capture_pipewire_monitor_pair(
         ))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Safe lock-free speaker probe playback (for synchronized phone-mic checks)
+// ---------------------------------------------------------------------------
+
+/// Status snapshot returned by [`LiveProbePlayer::start`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProbeStatus {
+    pub playing: bool,
+    pub output_device: Option<String>,
+    pub sample_rate: u32,
+    pub duration_s: f32,
+    pub message: String,
+}
+
+/// Generate soft, RMS-normalized pink noise using a deterministic xorshift64 PRNG
+/// and Paul Kellet's 7-pole pinking filter, with 200 ms raised-cosine fades and hard
+/// peak clamp `[-0.35, 0.35]`.
+pub fn generate_soft_pink_noise(sample_rate: u32, duration_s: f32, rms_target: f32) -> Vec<f32> {
+    if sample_rate == 0 || !duration_s.is_finite() || duration_s <= 0.0 {
+        return Vec::new();
+    }
+    let clamped_dur = duration_s.clamp(0.1, 15.0);
+    let n = ((sample_rate as f64) * (clamped_dur as f64)).round().max(1.0) as usize;
+    let target = if rms_target.is_finite() {
+        rms_target.clamp(0.01, 0.18)
+    } else {
+        0.08
+    };
+
+    // Deterministic xorshift64 white noise source in [-1, 1].
+    let mut state: u64 = 0x5EED_C0DE_A54A_19F3;
+    let mut b0 = 0.0_f64;
+    let mut b1 = 0.0_f64;
+    let mut b2 = 0.0_f64;
+    let mut b3 = 0.0_f64;
+    let mut b4 = 0.0_f64;
+    let mut b5 = 0.0_f64;
+    let mut b6 = 0.0_f64;
+
+    let mut out = Vec::with_capacity(n);
+    let mut sum_sq = 0.0_f64;
+    for _ in 0..n {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        let white = ((state as f64) / (u64::MAX as f64)) * 2.0 - 1.0;
+
+        b0 = 0.99886 * b0 + white * 0.0555179;
+        b1 = 0.99332 * b1 + white * 0.0750759;
+        b2 = 0.96900 * b2 + white * 0.1538520;
+        b3 = 0.86650 * b3 + white * 0.3104856;
+        b4 = 0.55000 * b4 + white * 0.5329522;
+        b5 = -0.7616 * b5 - white * 0.0168980;
+        let pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362;
+        b6 = white * 0.115926;
+
+        out.push(pink as f32);
+        sum_sq += pink * pink;
+    }
+
+    let rms = (sum_sq / (n as f64)).sqrt();
+    let gain = if rms > 1e-9 { (target as f64) / rms } else { 0.0 };
+    let fade_len = (((sample_rate as f64) * 0.2).round() as usize).min(n / 2);
+
+    for (i, s) in out.iter_mut().enumerate() {
+        let mut env = 1.0_f64;
+        if fade_len > 0 {
+            if i < fade_len {
+                let x = (i as f64) / (fade_len as f64);
+                env = 0.5 * (1.0 - (std::f64::consts::PI * x).cos());
+            } else if i >= n - fade_len {
+                let rem = n - 1 - i;
+                let x = (rem as f64) / (fade_len as f64);
+                env = 0.5 * (1.0 - (std::f64::consts::PI * x).cos());
+            }
+        }
+        let val = (*s as f64) * gain * env;
+        *s = (val as f32).clamp(-0.35, 0.35);
+    }
+
+    out
+}
+
+struct ActiveProbe {
+    stop_flag: Arc<AtomicBool>,
+    playing_flag: Arc<AtomicBool>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+/// Cloneable, stoppable lock-free `cpal` output player for soft room-probe playback.
+///
+/// The real-time audio callback performs zero heap allocations, locks, I/O, or logging.
+/// Playback automatically stops on [`LiveProbePlayer::stop`], on drop, or when its hard
+/// safety timeout elapses.
+#[derive(Clone, Default)]
+pub struct LiveProbePlayer {
+    active: Arc<std::sync::Mutex<Option<ActiveProbe>>>,
+}
+
+impl LiveProbePlayer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_playing(&self) -> bool {
+        let guard = match self.active.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard
+            .as_ref()
+            .map(|p| p.playing_flag.load(Ordering::Relaxed))
+            .unwrap_or(false)
+    }
+
+    pub fn stop(&self) {
+        let active = {
+            let mut guard = match self.active.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            guard.take()
+        };
+        if let Some(mut probe) = active {
+            probe.stop_flag.store(true, Ordering::Relaxed);
+            if let Some(handle) = probe.join_handle.take() {
+                let _ = handle.join();
+            }
+            probe.playing_flag.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn start(
+        &self,
+        samples: Vec<f32>,
+        sample_rate: u32,
+        output_device: Option<&str>,
+    ) -> Result<ProbeStatus, IoError> {
+        if sample_rate == 0 {
+            return Err(IoError::InvalidArgument(
+                "sample_rate must be > 0".to_string(),
+            ));
+        }
+        if samples.is_empty() {
+            return Err(IoError::InvalidArgument(
+                "probe samples must not be empty".to_string(),
+            ));
+        }
+
+        // Stop any running probe first so two signals never overlap.
+        self.stop();
+
+        let host = cpal::default_host();
+        let out_iter = host.output_devices().map_err(|e| {
+            IoError::DeviceUnavailable(format!("failed to enumerate cpal output devices: {e}"))
+        })?;
+        let (out_dev, out_name) =
+            select_device(out_iter, output_device, host.default_output_device(), "output")?;
+
+        let out_ranges: Vec<SupportedStreamConfigRange> = out_dev
+            .supported_output_configs()
+            .map(|iter| iter.collect())
+            .unwrap_or_default();
+        let out_default = out_dev.default_output_config().ok();
+        let (out_supported, out_rate) =
+            pick_best_f32_config(out_ranges, out_default, sample_rate, "output")?;
+        let out_cfg: StreamConfig = out_supported.into();
+        let out_channels = out_cfg.channels as usize;
+        if out_channels == 0 {
+            return Err(IoError::DeviceUnavailable(
+                "cpal output config reported zero channels".to_string(),
+            ));
+        }
+
+        let resampled = resample_linear_f32(&samples, sample_rate, out_rate);
+        let duration_s = (resampled.len() as f32) / (out_rate as f32);
+        let total_frames = resampled.len();
+
+        let ring_cap = total_frames
+            .clamp(4096, (out_rate as usize).saturating_mul(4).max(4096));
+        let (mut tx_prod, mut tx_cons) = HeapRb::<f32>::new(ring_cap).split();
+        let mut pushed = tx_prod.push_slice(&resampled);
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let playing_flag = Arc::new(AtomicBool::new(true));
+        let err_flag = Arc::new(AtomicBool::new(false));
+        let played_frames = Arc::new(AtomicUsize::new(0));
+
+        let cb_stop = Arc::clone(&stop_flag);
+        let cb_played = Arc::clone(&played_frames);
+        let cb_err = Arc::clone(&err_flag);
+
+        let out_stream = out_dev
+            .build_output_stream(
+                &out_cfg,
+                move |data: &mut [f32], _| {
+                    if cb_stop.load(Ordering::Relaxed) {
+                        data.fill(0.0);
+                        return;
+                    }
+                    let mut mono_in = [0.0_f32; RT_BLOCK_FRAMES];
+                    let mut mono_out = [0.0_f32; RT_BLOCK_FRAMES];
+                    let chunk_len = RT_BLOCK_FRAMES * out_channels;
+                    for chunk in data.chunks_mut(chunk_len) {
+                        let frames = chunk.len() / out_channels;
+                        if frames == 0 {
+                            chunk.fill(0.0);
+                            continue;
+                        }
+                        let popped = tx_cons.pop_slice(&mut mono_in[..frames]);
+                        if popped < frames {
+                            mono_in[popped..frames].fill(0.0);
+                        }
+                        let mut peak = 0.0_f32;
+                        let mut clipped = false;
+                        rt_sanitize_clamp_and_meter(
+                            &mono_in[..frames],
+                            &mut mono_out[..frames],
+                            0.35,
+                            &mut peak,
+                            &mut clipped,
+                        );
+                        if cb_stop.load(Ordering::Relaxed) {
+                            mono_out[..frames].fill(0.0);
+                        }
+                        for f in 0..frames {
+                            let sample = mono_out[f];
+                            let base = f * out_channels;
+                            for ch in 0..out_channels {
+                                chunk[base + ch] = sample;
+                            }
+                        }
+                        let rem_start = frames * out_channels;
+                        if rem_start < chunk.len() {
+                            chunk[rem_start..].fill(0.0);
+                        }
+                        cb_played.fetch_add(frames, Ordering::Relaxed);
+                    }
+                },
+                move |_err| {
+                    cb_err.store(true, Ordering::Relaxed);
+                },
+                None,
+            )
+            .map_err(|e| IoError::DeviceUnavailable(format!("failed to build probe stream: {e}")))?;
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let w_stop = Arc::clone(&stop_flag);
+        let w_playing = Arc::clone(&playing_flag);
+        let max_wait = Duration::from_secs_f32(duration_s.min(15.0) + 1.0);
+
+        let stream_send = SendStream(out_stream);
+        let join_handle = thread::spawn(move || {
+            let stream = stream_send.into_inner();
+            if let Err(e) = stream.play() {
+                let _ = ready_tx.send(Err(format!("failed to start probe playback: {e}")));
+                w_playing.store(false, Ordering::Relaxed);
+                return;
+            }
+            let _ = ready_tx.send(Ok(()));
+
+            let started = Instant::now();
+            while !w_stop.load(Ordering::Relaxed)
+                && !err_flag.load(Ordering::Relaxed)
+                && played_frames.load(Ordering::Relaxed) < total_frames
+                && started.elapsed() < max_wait
+            {
+                if pushed < total_frames {
+                    pushed += tx_prod.push_slice(&resampled[pushed..]);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            w_stop.store(true, Ordering::Relaxed);
+            drop(stream);
+            w_playing.store(false, Ordering::Relaxed);
+        });
+
+        match ready_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => {
+                let _ = join_handle.join();
+                return Err(IoError::DeviceUnavailable(msg));
+            }
+            Err(_) => {
+                stop_flag.store(true, Ordering::Relaxed);
+                let _ = join_handle.join();
+                return Err(IoError::DeviceUnavailable(
+                    "timed out starting probe playback stream".to_string(),
+                ));
+            }
+        }
+
+        {
+            let mut guard = match self.active.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            *guard = Some(ActiveProbe {
+                stop_flag,
+                playing_flag,
+                join_handle: Some(join_handle),
+            });
+        }
+
+        Ok(ProbeStatus {
+            playing: true,
+            output_device: Some(out_name.clone()),
+            sample_rate: out_rate,
+            duration_s,
+            message: format!("Playing soft rushing sound on '{out_name}'."),
+        })
+    }
+}
+
+struct SendStream(cpal::Stream);
+// SAFETY: cpal::Stream is moved once into a dedicated playback worker thread that owns,
+// plays, and drops it exclusively without sharing references across threads.
+unsafe impl Send for SendStream {}
+impl SendStream {
+    fn into_inner(self) -> cpal::Stream {
+        self.0
+    }
+}
+
+impl Drop for LiveProbePlayer {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.active) == 1 {
+            self.stop();
+        }
+    }
+}

@@ -16,7 +16,10 @@ pub use exporters::{
     EqualizerApoExporter, MiniDspBiquadsExporter, PipeWireFilterChainExporter,
     PowerampJsonExporter, WaveletGraphicEqExporter, WiimPeqJsonExporter,
 };
-pub use live::{capture_pipewire_monitor_pair, run_cpal_duplex_capture, LiveCaptureBuffer};
+pub use live::{
+    capture_pipewire_monitor_pair, generate_soft_pink_noise, run_cpal_duplex_capture,
+    LiveCaptureBuffer, LiveProbePlayer, ProbeStatus,
+};
 pub use pipewire_apply::{
     apply_pipewire_correction, bypass_pipewire_correction, pipewire_correction_status,
     PipeWireApplyStatus,
@@ -385,5 +388,45 @@ mod tests {
             matches!(err, IoError::DeviceUnavailable(_)),
             "expected IoError::DeviceUnavailable, got {err:?}"
         );
+    }
+
+    #[test]
+    fn soft_pink_noise_is_bounded_faded_and_pink_tilted() {
+        let fs = 48_000_u32;
+        let samples = generate_soft_pink_noise(fs, 2.0, 0.08);
+        assert_eq!(samples.len(), 96_000);
+
+        let peak = samples.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(peak <= 0.35, "pink noise peak {peak} exceeded safety clamp 0.35");
+        assert!(samples[0].abs() < 0.01, "start fade must start near zero");
+        assert!(samples[samples.len() - 1].abs() < 0.01, "end fade must end near zero");
+
+        // Compare low-pass smoothed energy vs first-difference (high-frequency) energy.
+        let mut lp = 0.0_f64;
+        let mut low_e = 0.0_f64;
+        let mut high_e = 0.0_f64;
+        let alpha = 0.05;
+        let mut prev = 0.0_f64;
+        for &s in &samples[9600..samples.len() - 9600] {
+            let x = s as f64;
+            lp += alpha * (x - lp);
+            let hp = x - prev;
+            prev = x;
+            low_e += lp * lp;
+            high_e += hp * hp;
+        }
+        assert!(
+            low_e > high_e * 1.2,
+            "pink noise should carry more low-band ({low_e:.4}) than high-band ({high_e:.4}) energy"
+        );
+    }
+
+    #[test]
+    fn live_probe_player_stop_is_idempotent() {
+        let player = LiveProbePlayer::new();
+        assert!(!player.is_playing());
+        player.stop();
+        player.stop();
+        assert!(!player.is_playing());
     }
 }

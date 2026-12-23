@@ -15,6 +15,10 @@ const state = {
   dollhouse: null,
   ghostSpeaker: null,
   ws: null,
+  room: null,
+  pwLiveActive: false,
+  hasMeasured: false,
+  hasCompared: false,
 };
 
 const GAUGE_CIRC = 2 * Math.PI * 92;
@@ -211,8 +215,149 @@ function applyScanData(data) {
   state.scan = data;
   renderSoundScore();
   renderProLab(data);
+  if (data.action_plan) {
+    renderActionPlan(data.action_plan);
+    if (Array.isArray(data.action_plan.ghost_move) && data.action_plan.ghost_move.length === 2) {
+      state.ghostSpeaker = { x: data.action_plan.ghost_move[0], y: data.action_plan.ghost_move[1] };
+      if (state.dollhouse) {
+        state.dollhouse.setState({ ghostSpeaker: state.ghostSpeaker });
+      }
+    }
+  }
   if (document.getElementById("view-pro").classList.contains("is-active")) {
     loadExportPreview(state.activeExportFormat);
+  }
+}
+
+function setJourneyStep(doneCount) {
+  const steps = [$("guideStep1"), $("guideStep2"), $("guideStep3")];
+  steps.forEach((el, idx) => {
+    if (!el) return;
+    el.classList.remove("is-done", "is-current");
+    if (idx < doneCount) el.classList.add("is-done");
+    else if (idx === doneCount) el.classList.add("is-current");
+  });
+}
+
+function renderActionPlan(plan) {
+  const list = $("actionPlanList");
+  const badge = $("signalQualityBadge");
+  if (!list || !plan) return;
+  if (badge) {
+    badge.classList.remove("is-good", "is-warn", "is-bad");
+    if (plan.signal_quality === "good") {
+      badge.classList.add("is-good");
+      badge.textContent = "Good level";
+    } else if (plan.signal_quality === "clipped") {
+      badge.classList.add("is-bad");
+      badge.textContent = "Too loud — lower volume slightly";
+    } else {
+      badge.classList.add("is-warn");
+      badge.textContent = "Too quiet — turn speakers up slightly";
+    }
+  }
+  list.innerHTML = "";
+  (plan.actions || []).forEach((item) => {
+    const card = document.createElement("div");
+    card.className = "action-item";
+
+    const top = document.createElement("div");
+    top.className = "action-item-top";
+    const imp = document.createElement("span");
+    imp.className = "action-badge";
+    imp.textContent = item.impact_label;
+    top.appendChild(imp);
+
+    const title = document.createElement("h3");
+    title.className = "action-title";
+    title.textContent = item.title;
+
+    const detail = document.createElement("p");
+    detail.className = "action-detail";
+    detail.textContent = item.detail;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = item.cta_action === "apply_pipewire"
+      ? "btn-primary btn-sm action-cta"
+      : "btn-ghost btn-sm action-cta";
+    if (item.cta_action === "apply_pipewire" && state.pwLiveActive) {
+      btn.textContent = "✅ Live on Speakers (Tap to Turn Off)";
+      btn.addEventListener("click", bypassPipeWire);
+    } else {
+      btn.textContent = item.cta_label;
+      btn.addEventListener("click", () => handleActionCta(item.cta_action, plan));
+    }
+
+    card.appendChild(top);
+    card.appendChild(title);
+    card.appendChild(detail);
+    card.appendChild(btn);
+    list.appendChild(card);
+  });
+}
+
+function handleActionCta(action, plan) {
+  if (action === "show_3d") {
+    if (plan && Array.isArray(plan.ghost_move) && plan.ghost_move.length === 2) {
+      state.ghostSpeaker = { x: plan.ghost_move[0], y: plan.ghost_move[1] };
+    }
+    const tab = $("tab-guided");
+    if (tab) tab.click();
+    setTimeout(refreshModalHeatmap, 80);
+  } else if (action === "open_treatment") {
+    const tab = $("tab-guided");
+    if (tab) tab.click();
+    setTimeout(() => {
+      const target = $("treatFreq");
+      if (target) target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 120);
+  } else if (action === "apply_pipewire") {
+    applyPipeWire();
+  }
+}
+
+async function fetchRoomProfile() {
+  try {
+    const res = await fetch("/api/room");
+    if (!res.ok) return;
+    const room = await res.json();
+    applyRoomProfileUI(room);
+  } catch (_) {}
+}
+
+function applyRoomProfileUI(room) {
+  state.room = room;
+  if ($("roomLx")) $("roomLx").value = String(room.lx);
+  if ($("roomLy")) $("roomLy").value = String(room.ly);
+  if ($("roomLz")) $("roomLz").value = String(room.lz);
+  document.querySelectorAll(".room-chip").forEach((b) => {
+    b.classList.toggle("is-active", b.dataset.preset === room.preset_name);
+  });
+}
+
+async function selectRoomPreset(presetName) {
+  try {
+    const room = await postJson("/api/room", { preset_name: presetName });
+    applyRoomProfileUI(room);
+    if ($("view-guided").classList.contains("is-active")) {
+      refreshModalHeatmap();
+    }
+  } catch (err) {
+    console.warn("Room preset failed", err);
+  }
+}
+
+async function saveCustomRoomDims() {
+  try {
+    const lx = parseFloat($("roomLx").value || "4.8");
+    const ly = parseFloat($("roomLy").value || "6.0");
+    const lz = parseFloat($("roomLz").value || "2.7");
+    const room = await postJson("/api/room", { preset_name: "custom", lx, ly, lz });
+    applyRoomProfileUI(room);
+    scheduleHeatmapRefresh();
+  } catch (_) {
+    scheduleHeatmapRefresh();
   }
 }
 
@@ -262,6 +407,14 @@ async function fetchNextPreference(outcome = null) {
     $("tasteStepBadge").textContent = `${resp.n_choices} ${resp.n_choices === 1 ? "pick" : "picks"}`;
     $("tasteAMeta").textContent = describeTasteShort(resp.pair.a);
     $("tasteBMeta").textContent = describeTasteShort(resp.pair.b);
+    if (resp.updated_scan) {
+      applyScanData(resp.updated_scan);
+      if (outcome) {
+        $("browserMicNote").textContent = "Updated your sound profile to match your taste!";
+        state.hasCompared = true;
+        if (state.hasMeasured && !state.pwLiveActive) setJourneyStep(2);
+      }
+    }
   } catch (err) {
     console.error("Preference next failed", err);
   }
@@ -745,7 +898,12 @@ function initEvents() {
   $("btnStemStop").addEventListener("click", stopStemAudio);
 
   $("btnBrowserMic").addEventListener("click", recordBrowserMic);
+  if ($("btnLaptopSweep")) $("btnLaptopSweep").addEventListener("click", runLaptopSweep);
   $("btnMusicTune").addEventListener("click", runMusicTune);
+
+  document.querySelectorAll(".room-chip").forEach((btn) => {
+    btn.addEventListener("click", () => selectRoomPreset(btn.dataset.preset));
+  });
 
   $("btnPwApply").addEventListener("click", applyPipeWire);
   $("btnPwBypass").addEventListener("click", bypassPipeWire);
@@ -768,7 +926,7 @@ function initEvents() {
 
   $("modalFreqSlider").addEventListener("input", scheduleHeatmapRefresh);
   ["roomLx", "roomLy", "roomLz"].forEach((id) => {
-    $(id).addEventListener("change", scheduleHeatmapRefresh);
+    $(id).addEventListener("change", saveCustomRoomDims);
   });
 
   $("btnPlacementStep").addEventListener("click", proposePlacementMove);
@@ -869,6 +1027,10 @@ function stopStemAudio() {
 async function recordBrowserMic() {
   const note = $("browserMicNote");
   const btn = $("btnBrowserMic");
+  const meterFill = $("micLevelFill");
+  const meterLabel = $("micLevelLabel");
+  const autoProbe = $("toggleAutoProbe") ? $("toggleAutoProbe").checked : true;
+
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     note.textContent = "Mic access needs HTTPS or localhost.";
     return;
@@ -879,8 +1041,9 @@ async function recordBrowserMic() {
   let sr = 48000;
   let merged = null;
   let voiceDspDisabled = false;
+  let probeStarted = false;
 
-  // Phase 1: Acquire mic and capture 4 seconds of raw audio
+  // Phase 1: Acquire mic, optionally play soft rushing sound from laptop, capture 4.5 s
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -896,6 +1059,17 @@ async function recordBrowserMic() {
       settings.noiseSuppression === false ||
       settings.autoGainControl === false;
 
+    if (autoProbe) {
+      note.textContent = "Starting soft sound from laptop speakers...";
+      try {
+        await postJson("/api/live/probe/start", { duration_s: 6.5, rms: 0.08 });
+        probeStarted = true;
+        await new Promise((r) => setTimeout(r, 400));
+      } catch (err) {
+        console.warn("Auto probe unavailable, continuing mic-only:", err);
+      }
+    }
+
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     const ctx = new AudioCtx();
     if (ctx.state === "suspended") {
@@ -908,9 +1082,9 @@ async function recordBrowserMic() {
 
     const chunks = [];
     let total = 0;
-    const targetSamples = Math.round(ctx.sampleRate * 4.0);
+    const targetSamples = Math.round(ctx.sampleRate * 4.5);
 
-    note.textContent = "Listening for 4 seconds — wave gently near your seat!";
+    note.textContent = "Slowly wave this phone in a small circle around your head!";
     $("captureStatus").textContent = "Listening from this device...";
 
     await new Promise((resolve) => {
@@ -918,6 +1092,26 @@ async function recordBrowserMic() {
         const ch = ev.inputBuffer.getChannelData(0);
         chunks.push(new Float32Array(ch));
         total += ch.length;
+
+        let sumSq = 0;
+        let peak = 0;
+        for (let i = 0; i < ch.length; i++) {
+          const a = Math.abs(ch[i]);
+          if (a > peak) peak = a;
+          sumSq += ch[i] * ch[i];
+        }
+        const rms = Math.sqrt(sumSq / Math.max(1, ch.length));
+        const rmsDb = 20 * Math.log10(Math.max(rms, 1e-5));
+        const meterPct = Math.max(2, Math.min(100, Math.round(((rmsDb + 60) / 58) * 100)));
+        if (meterFill) {
+          meterFill.style.width = `${meterPct}%`;
+          meterFill.classList.toggle("is-quiet", rmsDb < -48);
+          meterFill.classList.toggle("is-hot", peak > 0.92);
+        }
+        if (meterLabel) {
+          meterLabel.textContent = peak > 0.92 ? "Too loud" : rmsDb < -48 ? "Too quiet" : "Great level";
+        }
+
         const pct = Math.min(100, Math.round((total / targetSamples) * 100));
         $("capturePct").textContent = `${pct}%`;
         $("captureRingArc").style.strokeDashoffset = (RING_CIRC * (1 - pct / 100)).toFixed(2);
@@ -951,13 +1145,22 @@ async function recordBrowserMic() {
       note.textContent = `Could not start microphone: ${name || (err && err.message) || "unknown error"}`;
     }
     console.warn(err);
+    if (probeStarted) {
+      postJson("/api/live/probe/stop", {}).catch(() => {});
+    }
+    if (meterFill) meterFill.style.width = "0%";
+    if (meterLabel) meterLabel.textContent = "Mic idle";
     btn.disabled = false;
     return;
+  } finally {
+    if (probeStarted) {
+      postJson("/api/live/probe/stop", {}).catch(() => {});
+    }
   }
 
   // Phase 2: Upload and analyze captured audio
   try {
-    note.textContent = "Analyzing your room...";
+    note.textContent = "Building your personalized room plan...";
     const compact = new Array(merged.length);
     for (let i = 0; i < merged.length; i++) {
       compact[i] = Math.round(merged[i] * 1e5) / 1e5;
@@ -969,40 +1172,67 @@ async function recordBrowserMic() {
       pcm_mic: compact,
       voice_dsp_disabled: voiceDspDisabled,
     });
-    state.scan = state.scan || {
-      room: { lx: 4.8, ly: 6.0, lz: 2.7, speaker: [1.14, 1.15, 1.05], mic: [3.22, 2.05, 1.05] },
-      magic: {},
-      early_reflections: [],
-      sbir_notches: [],
-      grade: { early_reflections: [] },
-    };
-    state.scan.magic = {
-      sound_score: resp.sound_score,
-      sound_score_after: resp.sound_score_after,
-      analog_knobs: { summary: resp.analog_knobs_summary },
-      jargon_clean: resp.jargon_clean,
-      jargon_hits: [],
-    };
-    state.scan.freqs_hz = resp.freqs_hz;
-    state.scan.mag_db = resp.mag_db;
-    state.scan.target_db = resp.target_db;
-    state.scan.corrected_db = resp.corrected_db;
-    state.scan.bark_quarantined_frames = resp.frames_quarantined;
-    if (typeof state.scan.room_knowledge_pct !== "number") {
-      state.scan.room_knowledge_pct = resp.frames_kept > 0
-        ? Math.min(99, Math.round((1 - Math.exp(-resp.frames_kept / 12)) * 100))
-        : 0;
+    if (resp.scan) {
+      applyScanData(resp.scan);
+    } else {
+      state.scan = state.scan || {
+        room: { lx: 4.8, ly: 6.0, lz: 2.7, speaker: [1.14, 1.15, 1.05], mic: [3.22, 2.05, 1.05] },
+        magic: {},
+        early_reflections: [],
+        sbir_notches: [],
+        grade: { early_reflections: [] },
+      };
+      state.scan.magic = {
+        sound_score: resp.sound_score,
+        sound_score_after: resp.sound_score_after,
+        analog_knobs: { summary: resp.analog_knobs_summary },
+        jargon_clean: resp.jargon_clean,
+        jargon_hits: [],
+      };
+      state.scan.freqs_hz = resp.freqs_hz;
+      state.scan.mag_db = resp.mag_db;
+      state.scan.target_db = resp.target_db;
+      state.scan.corrected_db = resp.corrected_db;
+      state.scan.bark_quarantined_frames = resp.frames_quarantined;
+      renderSoundScore();
+      if (resp.action_plan) renderActionPlan(resp.action_plan);
     }
-    if (!Array.isArray(state.scan.nmp_mask)) {
-      state.scan.nmp_mask = new Array(resp.freqs_hz.length).fill(1);
-    }
-    renderSoundScore();
-    $("captureStatus").textContent = "Device mic scan complete!";
+
+    state.hasMeasured = true;
+    setJourneyStep(state.pwLiveActive ? 3 : 1);
+    $("captureStatus").textContent = "Room measured! Check your plan below.";
     note.textContent = resp.warnings.length
       ? resp.warnings[0]
       : `Heard ${resp.frames_kept} clean frames (${resp.frames_quarantined} skipped).`;
   } catch (err) {
     note.textContent = `Recorded audio, but analysis failed: ${err && err.message ? err.message : "unknown error"}`;
+    console.warn(err);
+  } finally {
+    if (meterFill) meterFill.style.width = "0%";
+    if (meterLabel) meterLabel.textContent = "Done";
+    btn.disabled = false;
+  }
+}
+
+async function runLaptopSweep() {
+  const btn = $("btnLaptopSweep");
+  const note = $("browserMicNote");
+  btn.disabled = true;
+  note.textContent = "Running sweep on your laptop speakers and mic...";
+  $("captureStatus").textContent = "Sweeping room...";
+  try {
+    const resp = await postJson("/api/live/capture-sweep", {});
+    if (resp.scan) {
+      applyScanData(resp.scan);
+    }
+    state.hasMeasured = true;
+    setJourneyStep(state.pwLiveActive ? 3 : 1);
+    $("capturePct").textContent = "100%";
+    $("captureRingArc").style.strokeDashoffset = "0";
+    $("captureStatus").textContent = "Laptop sweep complete!";
+    note.textContent = resp.message;
+  } catch (err) {
+    note.textContent = `Laptop sweep unavailable: ${err && err.message ? err.message : "check audio devices"}`;
     console.warn(err);
   } finally {
     btn.disabled = false;
@@ -1035,9 +1265,16 @@ async function refreshPipeWireStatus() {
   try {
     const res = await fetch("/api/pipewire/status");
     const st = await res.json();
-    const label = st.applied ? `Active (${st.band_count} bands)` : "Off";
+    state.pwLiveActive = Boolean(st.live_active);
+    const label = st.live_active
+      ? `LIVE (${st.band_count} bands)`
+      : st.applied
+      ? `Saved (${st.band_count} bands)`
+      : "Off";
     if ($("pwStatusPill")) $("pwStatusPill").textContent = label;
     if ($("proPwStatusOut")) $("proPwStatusOut").textContent = label;
+    if (state.scan && state.scan.action_plan) renderActionPlan(state.scan.action_plan);
+    if (st.live_active) setJourneyStep(3);
   } catch (_) {}
 }
 
@@ -1045,6 +1282,7 @@ async function applyPipeWire() {
   try {
     const st = await postJson("/api/pipewire/apply", {});
     $("magicExportFeedback").textContent = st.message;
+    state.pwLiveActive = Boolean(st.live_active);
     refreshPipeWireStatus();
   } catch (err) {
     $("magicExportFeedback").textContent = "Could not apply Linux audio profile.";
@@ -1055,6 +1293,7 @@ async function bypassPipeWire() {
   try {
     const st = await postJson("/api/pipewire/bypass", {});
     $("magicExportFeedback").textContent = st.message;
+    state.pwLiveActive = false;
     refreshPipeWireStatus();
   } catch (err) {
     $("magicExportFeedback").textContent = "Could not turn off Linux audio profile.";
@@ -1064,6 +1303,7 @@ async function bypassPipeWire() {
 initTabs();
 initEvents();
 checkHealth();
+fetchRoomProfile();
 refreshPipeWireStatus();
 runQuickScanSilently();
 fetchNextPreference();

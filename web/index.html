@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#0c0f14" />
   <title>OpenSchroeder — Room Sound Studio</title>
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="styles.css?v=3" />
 </head>
 <body>
   <div class="ambient-glow ambient-glow--amber" aria-hidden="true"></div>
@@ -48,6 +48,31 @@
     <!-- 1. MAGIC MODE (Strictly zero technical jargon)                   -->
     <!-- ================================================================ -->
     <section id="view-magic" class="view is-active" role="tabpanel" aria-labelledby="tab-magic">
+      <!-- 3-Step Guided Journey Bar -->
+      <div class="journey-bar" role="status" aria-label="Setup steps">
+        <div class="journey-step is-current" id="guideStep1">
+          <span class="step-num">1</span>
+          <span class="step-text">Measure Room</span>
+        </div>
+        <div class="journey-step" id="guideStep2">
+          <span class="step-num">2</span>
+          <span class="step-text">Compare &amp; Taste</span>
+        </div>
+        <div class="journey-step" id="guideStep3">
+          <span class="step-num">3</span>
+          <span class="step-text">Apply Live</span>
+        </div>
+      </div>
+
+      <!-- Quick Room Size Pills -->
+      <div class="room-preset-bar" role="group" aria-label="Room size">
+        <span class="room-preset-label">Your room:</span>
+        <button class="chip-btn room-chip" data-preset="desk" type="button">Desk</button>
+        <button class="chip-btn room-chip" data-preset="bedroom" type="button">Bedroom</button>
+        <button class="chip-btn room-chip is-active" data-preset="living" type="button">Living Room</button>
+        <button class="chip-btn room-chip" data-preset="large" type="button">Large</button>
+      </div>
+
       <div class="magic-hero">
         <!-- Radial Sound Score Card -->
         <article class="glass-card score-card">
@@ -105,33 +130,57 @@
             </svg>
             <div class="ring-core">
               <div class="ring-pct" id="capturePct">0%</div>
-              <div class="ring-msg" id="captureStatus">Tap below to start</div>
+              <div class="ring-msg" id="captureStatus">Ready when you are</div>
             </div>
           </div>
 
-          <div class="btn-row" style="justify-content:center; flex-wrap:wrap; width:100%;">
-            <button class="btn-primary btn-scan" id="btnVelvetScan" type="button">
-              ✨ 15-Second Velvet Scan
+          <p class="coach-copy" id="measureCoachCopy">
+            Sit in your usual spot. Tap Measure — your laptop will play a soft rushing sound for 5 seconds while you slowly wave this phone in a small circle around your head.
+          </p>
+
+          <!-- Live Mic Volume Meter -->
+          <div class="mic-meter-wrap" id="micLevelMeter" aria-label="Microphone volume meter">
+            <div class="mic-meter-track">
+              <div class="mic-meter-fill" id="micLevelFill"></div>
+            </div>
+            <span class="mic-meter-label" id="micLevelLabel">Mic idle</span>
+          </div>
+
+          <button class="btn-primary btn-scan" id="btnBrowserMic" type="button">
+            🎙️ Measure My Room (Phone Mic)
+          </button>
+
+          <div class="btn-row" style="justify-content:center; flex-wrap:wrap; width:100%; margin-bottom:10px;">
+            <button class="btn-ghost btn-sm" id="btnLaptopSweep" type="button">
+              💻 Laptop Mic Sweep
             </button>
-            <button class="btn-ghost" id="btnBrowserMic" type="button">
-              🎙️ Use This Device's Mic
+            <button class="btn-ghost btn-sm" id="btnMusicTune" type="button">
+              🎵 Tune With Any Song
             </button>
-            <button class="btn-ghost" id="btnMusicTune" type="button">
-              🎵 Tune With Music
+            <button class="btn-ghost btn-sm" id="btnVelvetScan" type="button">
+              ✨ Demo Room
             </button>
           </div>
+
           <div class="music-lock-row" id="musicLockRow" style="display:none;">
             <span class="lock-pill" id="lockBass">Bass</span>
             <span class="lock-pill" id="lockVocals">Vocals</span>
             <span class="lock-pill" id="lockTreble">Sparkle</span>
           </div>
-          <div class="muted-small" id="browserMicNote" style="min-height:1.1em; text-align:center;"></div>
+          <div class="muted-small" id="browserMicNote" style="min-height:1.1em; text-align:center; margin-bottom:10px;"></div>
 
-          <label class="toggle-chip" for="toggleDogBark">
-            <input type="checkbox" id="toggleDogBark" checked />
-            <span class="toggle-slider"></span>
-            <span class="toggle-label">🐕 Simulate Barking Dog</span>
-          </label>
+          <div class="toggle-row">
+            <label class="toggle-chip" for="toggleAutoProbe">
+              <input type="checkbox" id="toggleAutoProbe" checked />
+              <span class="toggle-slider"></span>
+              <span class="toggle-label">🔊 Play soft sound from laptop</span>
+            </label>
+            <label class="toggle-chip" for="toggleDogBark">
+              <input type="checkbox" id="toggleDogBark" checked />
+              <span class="toggle-slider"></span>
+              <span class="toggle-label">🐕 Demo dog bark</span>
+            </label>
+          </div>
 
           <div class="scan-stats">
             <div class="mini-stat">
@@ -145,6 +194,24 @@
           </div>
         </article>
       </div>
+
+      <!-- Personalized Action Plan Card -->
+      <article class="glass-card action-plan-card" style="margin-bottom:18px;">
+        <div class="card-head-row" style="align-items:center;">
+          <div>
+            <div class="card-eyebrow">Your Personalized Action Plan</div>
+            <h2 class="card-title" style="margin-bottom:2px;">Do These 3 Things for Better Sound</h2>
+          </div>
+          <span class="quality-badge" id="signalQualityBadge">Ready to measure</span>
+        </div>
+        <div class="action-plan-grid" id="actionPlanList">
+          <div class="action-item">
+            <div class="action-item-top"><span class="action-badge">Step 1</span></div>
+            <h3 class="action-title">Measure your room first</h3>
+            <p class="action-detail">Tap Measure My Room above to unlock tailored speaker moves, dial tips, and a live speaker filter.</p>
+          </div>
+        </div>
+      </article>
 
       <div class="magic-grid">
         <!-- #1 Free Physical Upgrade -->
@@ -506,6 +573,6 @@
     </section>
   </main>
 
-  <script type="module" src="app.js?v=2"></script>
+  <script type="module" src="app.js?v=3"></script>
 </body>
 </html>
