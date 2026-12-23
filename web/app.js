@@ -875,6 +875,12 @@ async function recordBrowserMic() {
   }
   btn.disabled = true;
   note.textContent = "Requesting mic access...";
+
+  let sr = 48000;
+  let merged = null;
+  let voiceDspDisabled = false;
+
+  // Phase 1: Acquire mic and capture 4 seconds of raw audio
   try {
     const stream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -885,15 +891,21 @@ async function recordBrowserMic() {
     });
     const track = stream.getAudioTracks()[0];
     const settings = track.getSettings ? track.getSettings() : {};
-    const voiceDspDisabled =
+    voiceDspDisabled =
       settings.echoCancellation === false ||
       settings.noiseSuppression === false ||
       settings.autoGainControl === false;
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     const ctx = new AudioCtx();
+    if (ctx.state === "suspended") {
+      await ctx.resume();
+    }
     const src = ctx.createMediaStreamSource(stream);
     const proc = ctx.createScriptProcessor(4096, 1, 1);
+    const silentGain = ctx.createGain();
+    silentGain.gain.value = 0;
+
     const chunks = [];
     let total = 0;
     const targetSamples = Math.round(ctx.sampleRate * 4.0);
@@ -912,30 +924,58 @@ async function recordBrowserMic() {
         if (total >= targetSamples) resolve();
       };
       src.connect(proc);
-      proc.connect(ctx.destination);
+      proc.connect(silentGain);
+      silentGain.connect(ctx.destination);
     });
 
     proc.disconnect();
+    silentGain.disconnect();
     src.disconnect();
     stream.getTracks().forEach((t) => t.stop());
-    const sr = ctx.sampleRate;
+    sr = ctx.sampleRate;
     await ctx.close();
 
-    const merged = new Float32Array(total);
+    merged = new Float32Array(total);
     let off = 0;
     for (const c of chunks) {
       merged.set(c, off);
       off += c.length;
     }
+  } catch (err) {
+    const name = err && err.name ? err.name : "";
+    if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+      note.textContent = "Microphone permission was denied — allow mic access in your browser settings.";
+    } else if (name === "NotFoundError") {
+      note.textContent = "No microphone was found on this device.";
+    } else {
+      note.textContent = `Could not start microphone: ${name || (err && err.message) || "unknown error"}`;
+    }
+    console.warn(err);
+    btn.disabled = false;
+    return;
+  }
 
+  // Phase 2: Upload and analyze captured audio
+  try {
     note.textContent = "Analyzing your room...";
+    const compact = new Array(merged.length);
+    for (let i = 0; i < merged.length; i++) {
+      compact[i] = Math.round(merged[i] * 1e5) / 1e5;
+    }
+
     const resp = await postJson("/api/live/analyze-pcm", {
       sample_rate: sr,
       mode: "mmm",
-      pcm_mic: Array.from(merged),
+      pcm_mic: compact,
       voice_dsp_disabled: voiceDspDisabled,
     });
-    state.scan = state.scan || { room: { lx: 4.8, ly: 6.0, lz: 2.7, speaker: [1.14, 1.15, 1.05], mic: [3.22, 2.05, 1.05] }, magic: {}, early_reflections: [], sbir_notches: [], grade: { early_reflections: [] } };
+    state.scan = state.scan || {
+      room: { lx: 4.8, ly: 6.0, lz: 2.7, speaker: [1.14, 1.15, 1.05], mic: [3.22, 2.05, 1.05] },
+      magic: {},
+      early_reflections: [],
+      sbir_notches: [],
+      grade: { early_reflections: [] },
+    };
     state.scan.magic = {
       sound_score: resp.sound_score,
       sound_score_after: resp.sound_score_after,
@@ -948,13 +988,21 @@ async function recordBrowserMic() {
     state.scan.target_db = resp.target_db;
     state.scan.corrected_db = resp.corrected_db;
     state.scan.bark_quarantined_frames = resp.frames_quarantined;
+    if (typeof state.scan.room_knowledge_pct !== "number") {
+      state.scan.room_knowledge_pct = resp.frames_kept > 0
+        ? Math.min(99, Math.round((1 - Math.exp(-resp.frames_kept / 12)) * 100))
+        : 0;
+    }
+    if (!Array.isArray(state.scan.nmp_mask)) {
+      state.scan.nmp_mask = new Array(resp.freqs_hz.length).fill(1);
+    }
     renderSoundScore();
     $("captureStatus").textContent = "Device mic scan complete!";
     note.textContent = resp.warnings.length
       ? resp.warnings[0]
       : `Heard ${resp.frames_kept} clean frames (${resp.frames_quarantined} skipped).`;
   } catch (err) {
-    note.textContent = "Could not access microphone — check browser permissions.";
+    note.textContent = `Recorded audio, but analysis failed: ${err && err.message ? err.message : "unknown error"}`;
     console.warn(err);
   } finally {
     btn.disabled = false;

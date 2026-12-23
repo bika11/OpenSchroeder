@@ -5,7 +5,7 @@ use std::sync::Arc;
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Query, State,
+        DefaultBodyLimit, Query, State,
     },
     http::StatusCode,
     response::IntoResponse,
@@ -325,7 +325,10 @@ pub fn build_router(state: Arc<AppState>, web_dir: PathBuf) -> Router {
         .route("/api/export", post(api_export))
         .route("/api/audio/stem/:name", get(live_api::api_audio_stem))
         .route("/api/live/capture-sweep", post(live_api::api_live_capture_sweep))
-        .route("/api/live/analyze-pcm", post(live_api::api_live_analyze_pcm))
+        .route(
+            "/api/live/analyze-pcm",
+            post(live_api::api_live_analyze_pcm).layer(DefaultBodyLimit::max(24 * 1024 * 1024)),
+        )
         .route("/api/live/music-tune", post(live_api::api_live_music_tune))
         .route("/api/pipewire/status", get(live_api::api_pipewire_status))
         .route("/api/pipewire/apply", post(live_api::api_pipewire_apply))
@@ -646,5 +649,60 @@ mod tests {
         std::env::remove_var("OPENSCHROEDER_PW_CONFIG_DIR");
         std::env::remove_var("OPENSCHROEDER_DATA_DIR");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn analyze_pcm_router_accepts_full_four_second_payload() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let state = Arc::new(AppState::new(AudioBackendMode::Virtual));
+        let web_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let app = build_router(state, web_dir);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let pcm_mic: Vec<f64> = (0..192_000)
+            .map(|i| 0.02 * (2.0 * std::f64::consts::PI * 100.0 * i as f64 / 48_000.0).sin())
+            .collect();
+        let body = serde_json::json!({
+            "sample_rate": 48_000,
+            "mode": "mmm",
+            "pcm_mic": pcm_mic,
+            "voice_dsp_disabled": true,
+        })
+        .to_string();
+        assert!(body.len() > 2 * 1024 * 1024, "payload should exceed default 2 MiB limit");
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect to test server");
+        let headers = format!(
+            "POST /api/live/analyze-pcm HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(body.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut response = String::new();
+        stream.read_to_string(&mut response).await.unwrap();
+        server.abort();
+
+        let status_line = response.lines().next().unwrap_or("");
+        assert!(
+            status_line.starts_with("HTTP/1.1 200 OK"),
+            "expected HTTP/1.1 200 OK, got: {status_line}\n{}",
+            &response[..response.len().min(400)]
+        );
+        assert!(
+            response.contains("\"jargon_clean\":true"),
+            "expected jargon_clean:true in response"
+        );
     }
 }

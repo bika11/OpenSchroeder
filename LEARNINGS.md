@@ -70,3 +70,13 @@ Ephemeral inbox capturing **mistakes, friction, measurement surprises, and repea
 - **root_cause:** `modal_response` set `cutoff = f_max.max(f_grid_max)`, expanding ~46M eigenmodes instead of capping at the modal band ceiling (`~1.5 * f_S` / `450 Hz`).
 - **proposed_fix:** Fix `DualBandRoomModel::predict_mag_db` and clamp `modal_response` cutoff inside `crates/dsp-core/src/placement/room_sim.rs`, guarded by a wideband unit test.
 - **status:** open
+
+### L-20261223-05 — Axum 2 MiB default body limit rejects 4 s browser PCM uploads with HTTP 413
+- **date:** 2026-12-23
+- **category:** testing
+- **severity:** high
+- **occurrences:** 1
+- **external_signal:** Pixel 8a Chrome had `RECORD_AUDIO` granted and recorded 4 s cleanly, yet `POST /api/live/analyze-pcm` failed with `HTTP 413 Failed to buffer the request body: length limit exceeded` (~2.35 MB JSON for 192,000 samples at 48 kHz); a single catch block masked it as a microphone permission error.
+- **root_cause:** Axum applies a default `2 MiB` `DefaultBodyLimit` on JSON extractors, while the original unit test only sent 16,384 samples directly to the handler (bypassing the router layer).
+- **proposed_fix:** Add `.layer(DefaultBodyLimit::max(24 * 1024 * 1024))` on `/api/live/analyze-pcm`, split mic vs upload `try/catch` in `web/app.js`, and guard with a real 192,000-sample HTTP router regression test.
+- **status:** promoted:crates/app-server/src/main.rs
